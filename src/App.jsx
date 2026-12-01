@@ -44,7 +44,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/01/2026b";
+const APP_VERSION = "12/01/2026c";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -26308,6 +26308,14 @@ export default function App() {
   }
   function onDragEnd(){ setDragId(null); setDragOverId(null); dragIdRef.current=null; }
   function updateCampaign(u, logEntry) {
+    // Keep the user's scroll position. Inline Campaigns-tab edits (status select, goal-hit/close dismiss,
+    // pixel/creative toggles, add-note) all flow through here; changing one re-sorts/re-filters the list, so
+    // the edited row moves or drops out and the browser jumps to the top. Capture the scroll offset and
+    // restore it after the re-render (double rAF), only if it actually moved — a no-op everywhere else (the
+    // Edit modal doesn't scroll-lock the body, so scrollY is unchanged there). Same pattern as onSetStatus.
+    const _sy = (typeof window !== "undefined") ? window.scrollY : 0;
+    if (typeof window !== "undefined" && typeof requestAnimationFrame === "function")
+      requestAnimationFrame(() => requestAnimationFrame(() => { if (Math.abs(window.scrollY - _sy) > 1) window.scrollTo(0, _sy); }));
     // Never persist the transient revenue-merge flag onto a real record.
     const { _fromArchive, ...u2 } = u;
     u = u2;
