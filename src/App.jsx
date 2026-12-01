@@ -44,7 +44,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "11/27/2026a";
+const APP_VERSION = "12/01/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -26204,7 +26204,15 @@ export default function App() {
     const [y,m] = month.split("-").map(Number);
     const lastDay = new Date(y, m, 0).getDate();
     const dstamp = `${String(m).padStart(2,"0")}/${String(lastDay).padStart(2,"0")}/${y}`;
-    const curMo = `${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2,"0")}`;
+    // Anchor "current month" to pacingNow() — the un-closed WORKING month the Revenue/Pacing tabs show —
+    // not the raw calendar month. On the first days of a new calendar month, before the prior month is
+    // closed, the two differ (e.g. tabs still on November while the calendar says December). Gating the
+    // headline + live-MTD sync on the raw calendar month meant an edit to that still-open prior month
+    // wrote ONLY the daily metricSeries, so the tabs — which read the headline / live MTD for their
+    // current month — showed 0 even though the series held the number. Matching the tabs' anchor makes a
+    // correction to the open working month show immediately, and collapses to new Date() once closed.
+    const _pn = pacingNow();
+    const curMo = `${_pn.getFullYear()}-${String(_pn.getMonth()+1).padStart(2,"0")}`;
     const patch = (x)=>{
       const series = (Array.isArray(x.metricSeries)?x.metricSeries:[]).filter(e=>{ const d=parseSeriesDate(e&&e.d); return !(d && d.getFullYear()===y && d.getMonth()===m-1); });
       series.push({ d:dstamp, i:impr||0, s:(spend==null?0:spend), vv:views||0 });
