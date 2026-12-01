@@ -44,7 +44,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/01/2026a";
+const APP_VERSION = "12/01/2026b";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -2807,6 +2807,160 @@ function parseIOPdf(text, uris = []) {
 }
 
 // Build draft campaign objects from parsed IO data.
+// ── Spinnaker "Digital Advertising Media Planner" PROPOSAL parser ──────────────────────────────────
+// A proposal is a product × month MATRIX: each product (TARGETED DISPLAY, PERFORMANCE TELEVISION,
+// PREMIUM AUDIENCE CTV, DIGITAL AUDIO …) lists one or more line items, each with per-month impressions,
+// a CLIENT (marked-up) CPM, and a cost. Unlike an IO (one buy), a proposal lays out a whole monthly
+// FLIGHT — exactly what Zeus's By-month goal schedule wants. We build ONE draft CPM campaign per line
+// item: contractRate = the client CPM, goal = total impressions, note1 = the monthly schedule,
+// contractValue = the client cost (= goal × CPM), flight dates = the item's first→last delivered month.
+// Media SPEND is left blank — that's the un-marked-up cost, which accrues from check-ins. Drafts flow
+// into the SAME review queue as Drop IO. Auto-detected, so either drop box works.
+function parseZeusProposal(text){
+  const t = String(text||"");
+  const isProposal = /Digital\s+Advertising\s+Media\s+Planner/i.test(t)
+    && /Total\s+Campaign\s+(?:Impressions|Investment)/i.test(t);
+  if(!isProposal) return { isProposal:false, drafts:[] };
+
+  const num = s => parseFloat(String(s).replace(/[$,\s]/g,""))||0;
+  const _MONF = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  const _fmtKs = n => n>=1000000?(+(n/1000000).toFixed(2))+"M":n>=1000?(+(n/1000).toFixed(n>=10000?0:1))+"K":String(Math.round(n));
+  const MON = {jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11};
+
+  // Header fields. pdf.js puts the label and its value on separate lines ("From:" \n value).
+  const lines = t.split("\n").map(l=>l.trim());
+  const fieldAfter = (label)=>{
+    for(let i=0;i<lines.length;i++){
+      const inline=(lines[i].match(new RegExp("^"+label+":\\s*(.+)","i"))||[])[1];
+      if(inline && inline.trim()) return inline.trim();
+      if(new RegExp("^"+label+":?\\s*$","i").test(lines[i])){
+        for(let j=i+1;j<Math.min(i+4,lines.length);j++){ if(lines[j] && lines[j]!=="$") return lines[j]; }
+      }
+    }
+    return "";
+  };
+  const partner   = fieldAfter("From");
+  const client    = fieldAfter("To") || fieldAfter("Media\\s+Planner\\s+for");
+  const rep       = fieldAfter("Rep");
+  const submitted = (fieldAfter("Date").match(/\d{1,2}\/\d{1,2}\/\d{4}/)||[])[0] || "";
+
+  // Ordered, de-duplicated month columns from the "Oct-26 Nov-26 …" header (it repeats on page 2).
+  const months = []; const seenMo=new Set();
+  for(const m of t.matchAll(/\b([A-Za-z]{3})-(\d{2})\b/g)){
+    const mo=MON[m[1].toLowerCase()]; if(mo==null) continue;
+    const y=2000+parseInt(m[2],10); const k=`${y}-${mo}`;
+    if(seenMo.has(k)) continue; seenMo.add(k); months.push({mo,y});
+  }
+  if(!months.length) return { isProposal:true, client, partner, submitted, drafts:[] };
+  const nMonths = months.length;
+
+  // product SECTION → Zeus platform. Explicit, not fuzzy — fuzzyPlatformGuess mis-reads item names
+  // (e.g. "Device ID Targeting" → DSP) — so the section header sets the platform; Performance Television
+  // splits its CTV vs OTT line items by name.
+  const SECMAP = [
+    { re:/TARGETED\s+DISPLAY/i,                   platform:"TD"    },
+    { re:/PERFORMANCE\s+TELEVISION/i,             platform:"CTV", ctvOtt:true },
+    { re:/PREMIUM\s+AUDIENCE\s+CTV/i,             platform:"PCTV"  },
+    { re:/GENERAL\s+AUDIENCE\s+CTV/i,             platform:"GCTV"  },
+    { re:/AUDIENCE\s+EXTENSION/i,                 platform:"AECTV" },
+    { re:/DIGITAL\s+AUDIO/i,                      platform:"TDA"   },
+    { re:/(?:BRANDED\s+)?PAID\s+SEARCH|\bSEM\b/i, platform:"SEM"   },
+    { re:/PRE-?ROLL|IN-?STREAM/i,                 platform:"TDV"   },
+    { re:/YOU\s*TUBE|TRUE\s*VIEW/i,               platform:"YT"    },
+  ];
+  // Any header — mapped product, skipped block, or a bottom-of-doc terminator — bounds a section's text.
+  const SKIP = /MOBILE\s*TO\s*SOCIAL|CREATIVE\s+DEVELOPMENT|STORIES|SNAP|TIK\s*TOK|LINKED\s*IN|AUDIENCE\s+SEGMENT\s+RECORDS|TARGET\s+MARKET|Total\s+Campaign/i;
+  const headerRe = new RegExp(SECMAP.map(s=>s.re.source).join("|")+"|"+SKIP.source, "ig");
+  // Dedup by the matched text (normalized): a product keyword also appears as an ITEM NAME inside its own
+  // block (e.g. "Premium Audience CTV"), which — case-insensitively — re-matches the section header and
+  // would fragment the section so its CPM/Cost fall outside. The real header is the FIRST occurrence (it
+  // precedes the item rows), so keep only that one per keyword.
+  const heads=[]; const seenH=new Set(); let hm;
+  while((hm=headerRe.exec(t))){ const key=hm[0].toUpperCase().replace(/\s+/g," ").trim(); if(seenH.has(key)) continue; seenH.add(key); heads.push({idx:hm.index}); }
+  heads.sort((a,b)=>a.idx-b.idx);
+
+  const stamp = (()=>{ const [y,m,d]=getToday().split("-"); return `${m}/${d}/${y}`; })();
+
+  // Trim an item's raw number run to { monthly:[…], total }. pdf.js lays a row out as its monthly cells
+  // then a Total cell; a multi-item block also appends a nameless SUBTOTAL row to the last item. The real
+  // total is the value equal to the running SUM of the months before it — take the largest such split
+  // (≤ month count) and drop everything after (the subtotal).
+  const trimRun = (vals)=>{
+    if(!vals.length) return null;
+    const maxK = Math.min(nMonths, vals.length-1);
+    for(let k=maxK;k>=1;k--){
+      let s=0; for(let j=0;j<k;j++) s+=vals[j];
+      if(Math.abs(s - vals[k]) <= Math.max(1, s*0.001)) return { monthly:vals.slice(0,k), total:vals[k] };
+    }
+    const s = vals.reduce((a,b)=>a+b,0);   // no clean total (single cell / non-summing) — all monthly
+    return { monthly:vals.slice(0, Math.min(vals.length,nMonths)), total:s };
+  };
+  // Parse an Item/CPM/Cost sub-block into [{name,vals:[…]}] — a non-numeric line starts a new item,
+  // following numeric lines are its cells. Nameless (subtotal) rows attach to the prior item and are
+  // trimmed off by trimRun.
+  const parseBlock = (block)=>{
+    const out=[]; let cur=null;
+    block.split("\n").map(l=>l.trim()).filter(l=>l && l!=="$").forEach(ln=>{
+      const bare = ln.replace(/\$/g,"").trim();
+      const isNum = /^-?[\d,]+(?:\.\d+)?%?$/.test(bare) || bare==="-";
+      if(isNum){ if(cur && bare!=="-") cur.vals.push(num(ln)); }
+      else { cur={name:ln, vals:[]}; out.push(cur); }
+    });
+    return out;
+  };
+
+  const drafts=[];
+  for(let i=0;i<heads.length;i++){
+    const h=heads[i], nxt=heads[i+1];
+    const sec=t.slice(h.idx, nxt?nxt.idx:t.length);
+    const prod=SECMAP.find(s=>s.re.test(sec.slice(0,120)));
+    if(!prod) continue;   // skipped block / terminator
+
+    const iIdx=sec.search(/\bItem\b/), cIdx=sec.search(/\bCPM\b/), kIdx=sec.search(/\bCost\b/);
+    if(iIdx<0 || cIdx<0 || cIdx<iIdx) continue;
+    const items   = parseBlock(sec.slice(iIdx+4, cIdx));
+    const cpmRows  = parseBlock(sec.slice(cIdx+3, kIdx>cIdx?kIdx:sec.length));
+    const costRows = kIdx>cIdx ? parseBlock(sec.slice(kIdx+4)) : [];
+    const cpmFor  = name => { const r=cpmRows.find(x=>x.name.toLowerCase()===name.toLowerCase()); return r&&r.vals.length?r.vals[0]:0; };
+    const costFor = name => { const r=costRows.find(x=>x.name.toLowerCase()===name.toLowerCase()); if(!r) return 0; const tr=trimRun(r.vals); return tr?tr.total:0; };
+
+    items.forEach(it=>{
+      const tr=trimRun(it.vals); if(!tr || !(tr.total>0)) return;
+      const monthly=tr.monthly, totalImpr=tr.total;
+      let cpm=cpmFor(it.name); const cost=costFor(it.name);
+      if(!(cpm>0) && cost>0 && totalImpr>0) cpm=+(cost/totalImpr*1000).toFixed(2);
+      const contractValue = cost>0 ? cost : (cpm>0 ? Math.round(totalImpr*cpm/1000*100)/100 : 0);
+
+      let platform=prod.platform;
+      if(prod.ctvOtt){ if(/\bOTT\b/i.test(it.name)) platform="OTT"; else if(/\bCTV\b/i.test(it.name)) platform="CTV"; }
+
+      const k=Math.min(monthly.length, nMonths);
+      const first=months[0], last=months[Math.max(0,k-1)];
+      const startDate=`${first.y}-${String(first.mo+1).padStart(2,"0")}-01`;
+      const endDate=`${last.y}-${String(last.mo+1).padStart(2,"0")}-${String(new Date(last.y,last.mo+1,0).getDate()).padStart(2,"0")}`;
+      // By-month note1 — one amount per month (a bare single month = that month's amount, not divided).
+      const note1 = monthly.slice(0,k).map((v,idx)=> v>0 ? `${_fmtKs(v)} ${_MONF[months[idx].mo]}` : "").filter(Boolean).join(" ");
+
+      drafts.push({
+        mediaPartner: partner || "",
+        campaignName: (client?client+" - ":"") + it.name,
+        platform, startDate, endDate,
+        status:"off", dealType:"CPM",
+        goal: String(Math.round(totalImpr)),
+        contractRate: cpm>0 ? String(cpm) : "",
+        contractValue: contractValue>0 ? contractValue.toFixed(2) : "",
+        note1,
+        note2: `📑 From proposal — CPM is the CLIENT (marked-up) rate; media spend accrues from check-ins. Verify flight dates${prod.ctvOtt?" & platform":""}.`,
+        ioNumber:"",
+        _fromProposal:true,
+        history:`${stamp} — From proposal${client?" ("+client+")":""}${rep?", Rep "+rep:""}: ${it.name} — ${Math.round(totalImpr).toLocaleString()} impr @ $${cpm||"?"} CPM, client investment $${contractValue?contractValue.toLocaleString():"?"} over ${k} mo`,
+      });
+    });
+  }
+
+  return { isProposal:true, client, campaignName:client, partner, submitted, drafts };
+}
+
 function buildDraftsFromIO(io) {
   const drafts = [];
   // Does the IO's FREE-TEXT notes ask to include Snapchat (e.g. "includes Snapchat, please include!")?
@@ -25219,6 +25373,22 @@ export default function App() {
     setPdfProcessing(true);
     try {
       const { text, uris } = await extractPdfText(file);
+      // Proposal first — a Spinnaker Media Planner (products × monthly columns) lays out a whole monthly
+      // flight. Auto-detected so EITHER drop box works; its per-item CPM drafts (client marked-up CPM +
+      // a By-month goal schedule) go straight into the same review queue below.
+      const proposal = parseZeusProposal(text);
+      if (proposal.isProposal && proposal.drafts.length) {
+        setPdfDrafts(prev => {
+          const base = Array.isArray(prev) ? prev : [];
+          const merged = [...base, ...proposal.drafts];
+          setPdfMeta({ reference:"", partner: proposal.partner || "", advertiser: proposal.client, submitted: proposal.submitted, fileName: file.name, _initialCount: merged.length, lowConfidence:false, isProposal:true });
+          setPdfDraftIdx(base.length);
+          return merged;
+        });
+        if (!silent) setPdfQueueOpen(true);
+        setPdfProcessing(false);
+        return;
+      }
       const io = parseIOPdf(text, uris);
       // Structured parse first; if it yields nothing (unrecognized format / fields didn't parse),
       // fall back to a best-effort whole-document scan so the user ALWAYS gets a draft to review.
@@ -27034,6 +27204,18 @@ export default function App() {
               style={{background:lightMode?"#fef3c7":"#1a1208",border:lightMode?"1px solid #f59e0b":"1px solid #f59e0b40",borderRadius:7,padding:"6px 13px",color:lightMode?"#d97706":"#fbbf24",fontWeight:700,fontSize:13,cursor:"pointer",display:"inline-flex",alignItems:"center",gap:6,opacity:pdfProcessing?0.6:1,transition:"background .15s, border-color .15s"}}
               title="Open the IO PDF drop box (or drop a PDF right here)">
               {pdfProcessing ? "⏳ Parsing…" : "📄 Drop IO PDF"}
+            </button>
+            {/* 📑 Drop Proposal — same drop box + review queue as Drop IO PDF, tuned for a Spinnaker Media
+                Planner PROPOSAL (products × monthly columns). Auto-detected, so it shares the handler; each
+                line item becomes a CPM draft with the client (marked-up) CPM + a By-month goal schedule. */}
+            <button
+              onClick={()=>{ if(!pdfProcessing) setIoDropOpen(true); }}
+              onDragOver={e=>{ e.preventDefault(); if(!pdfProcessing){ e.currentTarget.style.background=lightMode?"#bfdbfe":"#0b2540"; e.currentTarget.style.borderColor=lightMode?"#2563eb":"#60a5fa"; } }}
+              onDragLeave={e=>{ e.currentTarget.style.background=lightMode?"#dbeafe":"#0a1f33"; e.currentTarget.style.borderColor=lightMode?"#3b82f6":"#3b82f640"; }}
+              onDrop={e=>{ e.preventDefault(); e.currentTarget.style.background=lightMode?"#dbeafe":"#0a1f33"; e.currentTarget.style.borderColor=lightMode?"#3b82f6":"#3b82f640"; if(pdfProcessing) return; const file=e.dataTransfer.files&&e.dataTransfer.files[0]; if(file) handleIOPdfDrop(file); }}
+              style={{background:lightMode?"#dbeafe":"#0a1f33",border:lightMode?"1px solid #3b82f6":"1px solid #3b82f640",borderRadius:7,padding:"6px 13px",color:lightMode?"#1d4ed8":"#93c5fd",fontWeight:700,fontSize:13,cursor:"pointer",display:"inline-flex",alignItems:"center",gap:6,opacity:pdfProcessing?0.6:1,transition:"background .15s, border-color .15s"}}
+              title="Open the drop box (or drop a proposal PDF here) — parses a monthly Media Planner proposal into draft campaigns">
+              {pdfProcessing ? "⏳ Parsing…" : "📑 Drop Proposal"}
             </button>
             {/* Pending IO drafts chip — appears when user closed the modal without
                 finishing the queue. One click reopens the next draft for review. */}
