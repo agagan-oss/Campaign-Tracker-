@@ -44,7 +44,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/01/2026c";
+const APP_VERSION = "12/02/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -18410,7 +18410,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
       const existingMtd = snapField ? c[snapField]?.mtd : null;
       const existingBd  = existingMtd?.breakdown;
       const existingDate = existingMtd?.updatedAt;
-      const shouldRollOver = existingBd && existingBd.length && existingDate && existingDate !== stamp;
+      const shouldRollOver = existingBd && existingBd.length && existingDate && existingDate !== dataStamp;
       const priorBreakdown     = shouldRollOver ? existingBd : (existingMtd?.priorBreakdown || null);
       const priorBreakdownDate = shouldRollOver ? existingDate : (existingMtd?.priorBreakdownDate || null);
       // Build the MTD snapshot — same shape for every source. The `breakdown` array
@@ -18423,7 +18423,13 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
         spend:       u.spend||null,
         cpm:         computedCpm||null,
         vcr:         u.completionRate||null,
-        updatedAt:   stamp,
+        // Stamp the snapshot with the DATA date the user picked (dataStamp), not the import clock
+        // time (stamp). latestDataMonth reads this to decide which month the data belongs to — so a
+        // drop dated into a CLOSED month (e.g. entering a forgotten campaign's 11/30 finals on 12/02)
+        // books once in that month instead of ALSO masquerading as the live month's MTD (which caused
+        // a phantom duplicate + double-counted spend → a fake current-month loss). API syncs set their
+        // own snapshot.updatedAt from the backend, so they're unaffected.
+        updatedAt:   dataStamp,
         // Save breakdown even when only 1 line was mapped — lets the user verify
         // the data via the dropdown and use Move/Clear if it's the wrong campaign.
         breakdown:   u.breakdown && u.breakdown.length >= 1 ? u.breakdown : null,
