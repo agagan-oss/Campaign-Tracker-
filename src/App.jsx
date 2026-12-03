@@ -44,7 +44,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/02/2026a";
+const APP_VERSION = "12/03/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -16519,8 +16519,9 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     if(!Array.isArray(rows)) return null;
     // Order the review list so YOUR campaigns surface first and the noise sinks (Austin — reversed the earlier
     // "unmapped first", which buried his real matches under rows he just scrolls past to find his own). Order:
-    //   0 = FUZZY auto-match — a real match to one of your campaigns (score < 100%) → TOP, SHAKIEST (lowest)
-    //       score first (Austin), so the uncertain matches that need a look are right where you land.
+    //   0 = NEEDS REVIEW → TOP, SHAKIEST (lowest) score first (Austin): either a FUZZY auto-match
+    //       (score < 100%), OR any match a guard DEMOTED below 0.7 (a renewal that re-hit its ended
+    //       archived flight, a collision, an ambiguous tie) — even a remembered one — so it can't hide.
     //   1 = REMEMBERED (purple ✓) / exact 100% / manual pick → MIDDLE ("all set" — nothing to decide).
     //   2 = UNMAPPED — no match found (map it, or most likely ignore) → BOTTOM.
     //       Ignored rows are hidden from this list entirely (isIgnoredName).
@@ -16528,6 +16529,13 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
       const a = mp[i];
       if(!a) return 2;                                            // UNMAPPED → bottom (most likely ignore)
       const c = conf[i];
+      // A match a GUARD knocked down to low confidence (closed-archive renewal, collision, ambiguous tie)
+      // was demoted precisely so you LOOK at it — even a remembered/exact one. Surface those at the TOP for
+      // review, ahead of the "all set" tier, regardless of memory status. 0.7 mirrors the row's ⚠ badge.
+      // (Austin: a remembered DSP advertiser whose campaign renewed under a NEW name re-matched the OLD
+      //  archived flight at 40% + "⚠ ended Jul" but sat buried in the middle with the done rows — because
+      //  the memory check below fired first — instead of rising up where he could re-point it.)
+      if(c !== undefined && c < 0.7) return 0;                   // guard-demoted / shaky → top (needs review)
       const isMem = mem[i] != null && String(mem[i]) === String(a);
       if(isMem || c === undefined || c >= 1.0) return 1;         // remembered / exact 100% / manual → "all set"
       return 0;                                                   // fuzzy auto-match (score < 1.0) → top
