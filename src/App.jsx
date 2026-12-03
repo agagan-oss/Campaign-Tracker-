@@ -44,7 +44,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/03/2026a";
+const APP_VERSION = "12/03/2026b";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -9832,6 +9832,10 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
   // offBannerOpen: whether the "off campaigns with data" banner is expanded
   // to show the full list with per-row activate buttons.
   const [offBannerOpen, setOffBannerOpen] = useState(false);
+  // pendingBannerOpen: whether the "Pending campaigns that are already delivering" banner is
+  // expanded to show the per-row list (promote-to-Active buttons). Starts open — it's rare and
+  // actionable, so when it fires you want to see what to flip.
+  const [pendingBannerOpen, setPendingBannerOpen] = useState(true);
   // showOffSection: whether the "Off Campaigns" section (paused/goal-hit
   // campaigns) is expanded. Defaults OPEN — the user wants to see them by default
   // since they're intentionally paused (hit goal, etc.) and the data is useful.
@@ -12182,6 +12186,19 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
     return impr > 0 || recent;
   });
 
+  // Campaigns still marked "Pending" (purple, status="") that are ALREADY DELIVERING. Unlike "off",
+  // Pending campaigns DO pace (status "" isn't stopped) — so this isn't about surfacing hidden lines,
+  // it's a heads-up: the campaign went live but is still flagged Pending, so promote it to Active.
+  // (Austin: "see when a pending campaign has active spend.") Keyed on real delivery — impressions OR
+  // spend this month — not just a sync, so a 0-delivery ping doesn't false-flag. c.impressions/c.spend
+  // mirror the live MTD snapshot, so a check-in dated into this month shows here the same day.
+  const pendingWithData = campaigns.filter(c => {
+    if ((c.status || "") !== "") return false;           // ONLY the explicit "Pending" status
+    const impr  = parseInt(c.impressions) || 0;
+    const spend = parseFloat(c.spend) || 0;
+    return impr > 0 || spend > 0;
+  });
+
   // ── Month-over-month "notable movers" ────────────────────────────────────────
   // When the compare toggle is on, scan the filtered campaigns for RATE metrics (CTR, CPM,
   // VCR, Frequency) that swung notably vs last month, and surface only those — keeping the
@@ -12500,6 +12517,75 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
     </div>
     {/* Check-in drop box opens here, right under the toggle row, when active. */}
     {quickCheckInPanel && <div style={{marginBottom:14}}>{quickCheckInPanel}</div>}
+
+    {/* ── "Pending but already delivering" banner ──────────────────────────────────────────────
+        Campaigns still flagged Pending (purple) that now have impressions/spend. They DO pace, so
+        this is a promote-to-Active nudge, not a hidden-line rescue. Only renders when ≥1 qualifies,
+        so Pacing stays clean otherwise. Mirrors the off-banner layout; purple to match the status. */}
+    {pendingWithData.length > 0 && (
+      <div style={{background:lightMode?"#faf5ff":"#120b1e",border:`1px solid ${lightMode?"#d8b4fe":"#a855f74d"}`,borderRadius:9,marginBottom:12,overflow:"hidden"}}>
+        <div onClick={()=>setPendingBannerOpen(v=>!v)}
+          style={{padding:"10px 14px",display:"flex",alignItems:"center",gap:10,cursor:"pointer",userSelect:"none"}}>
+          <span style={{fontSize:14}}>⚡</span>
+          <div style={{flex:1,minWidth:0}}>
+            <div style={{fontSize:12,fontWeight:700,color:lightMode?"#7e22ce":"#c4a0ff"}}>
+              {pendingWithData.length} campaign{pendingWithData.length!==1?"s":""} marked Pending {pendingWithData.length===1?"is":"are"} already delivering — promote to Active?
+            </div>
+            {!pendingBannerOpen && (
+              <div style={{fontSize:10,color:lmTxtS,marginTop:2,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>
+                {pendingWithData.slice(0,4).map(c=>c.campaignName.trim()).join(" · ")}
+                {pendingWithData.length>4&&` · +${pendingWithData.length-4} more`}
+              </div>
+            )}
+          </div>
+          <span style={{fontSize:11,fontWeight:700,color:lightMode?"#7e22ce":"#c4a0ff",whiteSpace:"nowrap"}}>
+            {pendingBannerOpen ? "Hide list ▴" : "Review list ▾"}
+          </span>
+        </div>
+        {pendingBannerOpen && (
+          <div style={{borderTop:`1px solid ${lightMode?"#e9d5ff":"#a855f733"}`,maxHeight:320,overflowY:"auto"}}>
+            {pendingWithData.map(c => {
+              const impr = parseInt(c.impressions) || 0;
+              const spend = parseFloat(c.spend) || 0;
+              const lastSync = [c.lastQciDate, c.lastMetricUpdate].filter(x=>x&&/^\d{4}-\d{2}-\d{2}$/.test(x)).sort().pop();
+              const dr = daysRemaining(c);
+              return (
+                <div key={c.id} style={{display:"flex",alignItems:"center",gap:10,padding:"8px 14px",borderBottom:`1px solid ${lightMode?"#f3e8ff":"#1b1228"}`}}>
+                  <span style={{...vBadge(PLT_COLORS[c.platform]||PLT_COLORS.default),borderRadius:3,padding:"1px 6px",fontSize:10,fontWeight:700,flexShrink:0}}>{c.platform}</span>
+                  <div style={{flex:1,minWidth:0}}>
+                    <div style={{fontSize:12,fontWeight:600,color:lightMode?"#0f172a":"#d8eaf8",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{c.campaignName.trim()}</div>
+                    <div style={{fontSize:10,color:lmTxtS,marginTop:1}}>
+                      {c.mediaPartner}
+                      {impr > 0 && <span> · {impr.toLocaleString()} impr</span>}
+                      {spend > 0 && <span> · ${spend.toLocaleString(undefined,{maximumFractionDigits:0})}</span>}
+                      {lastSync && <span> · updated {fmtDate(lastSync)}</span>}
+                      {dr !== null && dr >= 0 && <span> · {dr === 0 ? "ends today" : `${dr}d left`}</span>}
+                      {c.endDate && dr !== null && dr < 0 && <span style={{color:lightMode?"#dc2626":"#fca5a5"}}> · ended {fmtDate(c.endDate)}</span>}
+                    </div>
+                  </div>
+                  <button onClick={()=>onEdit(c)} title="Open campaign details"
+                    style={{background:"none",border:`1px solid ${lightMode?"#cbd5e1":"#334155"}`,borderRadius:5,color:lightMode?"#475569":"#7a9bbf",fontSize:10,padding:"4px 9px",cursor:"pointer",fontWeight:600,whiteSpace:"nowrap",flexShrink:0}}>
+                    Edit
+                  </button>
+                  <button onClick={()=>onActivate(c.id)} title="Flip status from Pending to Active"
+                    style={{background:lightMode?"#7e22ce":"#2a0e4a",border:`1px solid ${lightMode?"#7e22ce":"#a855f766"}`,borderRadius:5,color:lightMode?"#ffffff":"#c4a0ff",fontSize:10,padding:"4px 9px",cursor:"pointer",fontWeight:700,whiteSpace:"nowrap",flexShrink:0}}>
+                    ✓ Activate
+                  </button>
+                </div>
+              );
+            })}
+            {pendingWithData.length > 1 && (
+              <div style={{padding:"8px 14px",display:"flex",justifyContent:"flex-end",background:lightMode?"#faf5ff":"#120b1e"}}>
+                <button onClick={()=>{ pendingWithData.forEach(c=>onActivate(c.id)); }}
+                  style={{background:"none",border:`1px solid ${lightMode?"#a855f7":"#a855f766"}`,color:lightMode?"#7e22ce":"#c4a0ff",borderRadius:5,padding:"4px 11px",fontSize:10,fontWeight:700,cursor:"pointer"}}>
+                  Activate all {pendingWithData.length} →
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    )}
 
     {/* "Off" campaigns with recent data — click to expand into a list of
         candidates with per-row activate buttons (so the user can review each
