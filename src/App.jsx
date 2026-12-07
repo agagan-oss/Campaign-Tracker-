@@ -1,6 +1,37 @@
 import React, { useState, useMemo, useEffect, useRef, Fragment } from "react";
 import ReactDOM from "react-dom"; // for createPortal — bundled by Vite on the deployed site; the localhost index.html strips this line (ReactDOM is already a UMD global there)
 
+// ── PRIMARY DATA STORE: IndexedDB, fronted by a synchronous in-memory cache ───────────────────
+// localStorage caps at ~5MB per origin. IndexedDB has GBs of room, but its API is async while the
+// whole tracker reads/writes localStorage synchronously in hundreds of places. Bridge: at boot we
+// hydrate every Zeus key from IndexedDB into `_memCache` (a Map), THEN mount the app (the gate
+// component blocks render until hydration resolves). From then on every getItem/setItem/removeItem/
+// key/length is a synchronous cache op — so NO existing call site changes — and each write marks the
+// key dirty and schedules a debounced async persist into the IDB "kv" store. Paths that reload the
+// page (import/undo/restore) flush synchronously first (await _flushKvNow). If IndexedDB is
+// unavailable (private window, blocked), _idbAvailable stays false and the shim falls straight through
+// to real window.localStorage — exactly the old behavior, cap and all. Keys are un-prefixed (Zeus);
+// a "ambio::" key belongs to the Ambio fork and is never touched (only matters on a shared origin).
+const _memCache = new Map();   // Zeus key → string value (only while _idbAvailable)
+let   _idbAvailable = false;    // true once the kv store has hydrated into _memCache
+let   _idbHydrated  = false;    // bootHydrate ran (success or give-up); gates the app render
+const _dirty = new Set();       // keys changed since last persist
+let   _flushTimer = null;
+const localStorage = (function(real){
+  if(!real) return { getItem:()=>null, setItem:()=>{}, removeItem:()=>{}, clear:()=>{}, key:()=>null, get length(){ return 0; } };
+  const ours = k => typeof k==="string" && k.indexOf("ambio::")!==0; // Zeus owns the un-prefixed keys
+  const cacheNames = () => { const out=[]; for(const k of _memCache.keys()){ if(ours(k)) out.push(k); } return out; };
+  const realNames  = () => { const out=[]; for(let i=0;i<real.length;i++){ const k=real.key(i); if(ours(k)) out.push(k); } return out; };
+  return {
+    getItem(k){ return _idbAvailable ? (_memCache.has(k) ? _memCache.get(k) : null) : real.getItem(k); },
+    setItem(k,v){ v=String(v); if(_idbAvailable){ _memCache.set(k, v); _dirty.add(k); _scheduleFlush(); } else { real.setItem(k, v); } },
+    removeItem(k){ if(_idbAvailable){ _memCache.delete(k); _dirty.add(k); _scheduleFlush(); } else { real.removeItem(k); } },
+    clear(){ if(_idbAvailable){ cacheNames().forEach(n=>{ _memCache.delete(n); _dirty.add(n); }); _scheduleFlush(); } else { realNames().forEach(n => real.removeItem(n)); } },
+    key(i){ const n = _idbAvailable?cacheNames():realNames(); return (i>=0 && i<n.length) ? n[i] : null; },
+    get length(){ return (_idbAvailable?cacheNames():realNames()).length; },
+  };
+})(typeof window !== "undefined" ? window.localStorage : null);
+
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -44,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/03/2026b";
+const APP_VERSION = "12/07/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -65,14 +96,63 @@ const ARCHIVE_DAYS = 5;
 const FSA_SUPPORTED = typeof window !== "undefined" && "showDirectoryPicker" in window;
 function _backupIdb(){
   return new Promise((res,rej)=>{
-    const r = indexedDB.open("zeus-backup", 2);
+    const r = indexedDB.open("zeus-backup", 3);
     r.onupgradeneeded = () => { try { const db=r.result;
       if(!db.objectStoreNames.contains("handles"))   db.createObjectStore("handles");
       if(!db.objectStoreNames.contains("snapshots"))  db.createObjectStore("snapshots"); // full-payload safety copies
+      if(!db.objectStoreNames.contains("kv"))         db.createObjectStore("kv"); // PRIMARY data store (lifts the ~5MB localStorage cap) — see the localStorage shim up top
     } catch(e){} };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
   });
+}
+// ── kv store persistence (backs the synchronous localStorage shim at the top of the file) ──────
+// Zeus keys are un-prefixed; anything starting with "ambio::" belongs to the Ambio fork and is skipped
+// (defensive — only matters if Zeus ever shares an origin/DB with an old Ambio build).
+function _isZeusKey(k){ return typeof k==="string" && k.indexOf("ambio::")!==0; }
+function _scheduleFlush(){ if(_flushTimer!=null) return; try{ _flushTimer=setTimeout(()=>{ _flushTimer=null; _flushKv(); }, 250); }catch(e){ _flushTimer=null; } }
+async function _flushKv(){
+  if(!_idbAvailable || !_dirty.size) return;
+  const ops=[..._dirty]; _dirty.clear();
+  try{
+    const db=await _backupIdb();
+    await new Promise((res,rej)=>{ const tx=db.transaction("kv","readwrite"); const st=tx.objectStore("kv");
+      ops.forEach(k=>{ if(_memCache.has(k)) st.put(_memCache.get(k), k); else st.delete(k); });
+      tx.oncomplete=res; tx.onerror=()=>rej(tx.error); tx.onabort=()=>rej(tx.error); });
+    db.close();
+  }catch(e){ ops.forEach(k=>_dirty.add(k)); } // re-queue on failure so nothing is silently dropped
+}
+// Flush NOW and resolve only when the data is actually on disk — call before any location.reload().
+function _flushKvNow(){ if(_flushTimer!=null){ try{ clearTimeout(_flushTimer); }catch(e){} _flushTimer=null; } return _flushKv(); }
+// Boot: load every Zeus key from IDB into _memCache, migrating from localStorage on first run.
+async function bootHydrateKv(){
+  if(_idbHydrated) return;
+  try{
+    if(typeof indexedDB==="undefined") throw new Error("no idb");
+    const db=await _backupIdb();
+    const entries=await new Promise((res,rej)=>{ const tx=db.transaction("kv","readonly"); const st=tx.objectStore("kv");
+      const kq=st.getAllKeys(), vq=st.getAll(); let K=null,V=null;
+      kq.onsuccess=()=>{ K=kq.result; }; vq.onsuccess=()=>{ V=vq.result; };
+      tx.oncomplete=()=>res((K||[]).map((k,i)=>[k,(V||[])[i]])); tx.onerror=()=>rej(tx.error); });
+    for(const [k,v] of entries){ if(_isZeusKey(k) && typeof v==="string") _memCache.set(k,v); }
+    _idbAvailable=true;
+    // One-time migration: kv store empty but window.localStorage still holds Zeus keys → copy them in.
+    if(_memCache.size===0 && typeof window!=="undefined" && window.localStorage){
+      const real=window.localStorage;
+      for(let i=0;i<real.length;i++){ const k=real.key(i); if(_isZeusKey(k)){ const v=real.getItem(k); if(v!=null){ _memCache.set(k,v); _dirty.add(k); } } }
+      if(_dirty.size) await _flushKvNow();
+    }
+    db.close();
+    try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
+  }catch(e){ _idbAvailable=false; } // IDB unavailable → shim falls back to window.localStorage (old behavior, 5MB cap)
+  _idbHydrated=true;
+}
+// Safety net: best-effort flush when the page is being hidden/unloaded (covers paths without an explicit flush).
+if(typeof window!=="undefined"){
+  try{
+    window.addEventListener("visibilitychange", ()=>{ if(document.visibilityState==="hidden") _flushKvNow(); });
+    window.addEventListener("pagehide", ()=>{ _flushKvNow(); });
+  }catch(e){}
 }
 // A durable, OUT-OF-localStorage copy of the whole tracker. IndexedDB is a separate store that survives a
 // localStorage wipe (it survived the user's 2026-07-29 power-loss wipe — the folder handle lived here), so
@@ -25273,7 +25353,27 @@ function HomeDashboard({ campaigns, monthPnl=null, archive=[], reminders, activi
   );
 }
 
+// Boot gate: block the first render until the IndexedDB data store has hydrated into _memCache, so
+// AppInner's useState initializers (which read localStorage synchronously) see the real data, not an
+// empty store. Shows a tiny splash for the ~1 frame hydration takes. If IDB is unavailable the hydrate
+// resolves instantly with _idbAvailable=false and the shim falls back to window.localStorage.
 export default function App() {
+  const [ready, setReady] = useState(_idbHydrated);
+  useEffect(() => {
+    let on = true;
+    if (_idbHydrated) { setReady(true); return; }
+    bootHydrateKv().then(() => { if (on) setReady(true); });
+    return () => { on = false; };
+  }, []);
+  if (!ready) return (
+    <div style={{minHeight:"100vh",background:"#061614",color:"#4a9eff",display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"-apple-system,'Segoe UI',sans-serif",fontSize:15,fontWeight:600}}>
+      Loading Tracker…
+    </div>
+  );
+  return <AppInner />;
+}
+
+function AppInner() {
   const today = getToday();
   const COLS = 12;
   const { confirm, dialog, onResolve } = useConfirm();
@@ -26163,7 +26263,18 @@ export default function App() {
   // failing. localStorage is UTF-16 (~2 bytes/char); ~2.6M chars is the practical danger line, so this is
   // the fraction of that. Recomputed when the big data changes.
   const [storagePct, setStoragePct] = useState(0);
-  useEffect(()=>{ try { let total=0; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); total += (k?k.length:0) + (localStorage.getItem(k)||"").length; } setStoragePct(total/2600000); } catch(e){} },[campaigns, archive, activityLog, reminders]);
+  useEffect(()=>{ let on=true; (async()=>{
+    // On IndexedDB the ~5MB localStorage cap is gone — measure real browser quota usage (usually GBs of
+    // headroom), so the gauge sits near empty and the pre-cap warning stays quiet. Fall back to the old
+    // char-count÷2.6M estimate when IDB isn't in use (private window) or estimate() is unavailable.
+    if(_idbAvailable){ try{ if(navigator.storage && navigator.storage.estimate){ const est=await navigator.storage.estimate(); if(on && est && est.quota){ setStoragePct((est.usage||0)/est.quota); return; } } }catch(e){} }
+    try { let total=0; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); total += (k?k.length:0) + (localStorage.getItem(k)||"").length; } if(on) setStoragePct(total/2600000); } catch(e){}
+  })(); return ()=>{ on=false; }; },[campaigns, archive, activityLog, reminders]);
+  // IndexedDB couldn't start (private/locked browser) → the app fell back to the old ~5MB localStorage
+  // store. Warn the user so they know the cap is back and to export a backup. Dismissible per session;
+  // re-warns on reload since it's a real risk condition.
+  const storageFallback = _idbHydrated && !_idbAvailable;
+  const [storageFallbackDismissed, setStorageFallbackDismissed] = useState(false);
   // One-time repair of stale pre-reset check-in entries on load (see repairMetricSeries). Idempotent —
   // once cleaned there's nothing to remove, so it won't keep rewriting. Covers active + archived.
   useEffect(()=>{
@@ -26993,7 +27104,7 @@ export default function App() {
       } catch (e) {}
     })();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const doRecoverFromSnapshot = () => {
+  const doRecoverFromSnapshot = async () => {
     const p = recoverySnap && recoverySnap.parsed; if (!p) return;
     const mode = (recoverySnap && recoverySnap.mode) || "full";
     try {
@@ -27011,6 +27122,7 @@ export default function App() {
         if (p.monthResetKey)  localStorage.setItem(MONTH_RESET_KEY, p.monthResetKey);
         if (p.settings && typeof p.settings === "object") Object.entries(p.settings).forEach(([k,v]) => { try { if (typeof v === "string") localStorage.setItem(k, v); } catch(e){} });
       }
+      await _flushKvNow(); // persist to IndexedDB before the reload, or the restored data is lost
       location.reload();
     } catch (e) { alert("Restore failed: " + (e && e.message)); }
   };
@@ -27030,7 +27142,7 @@ export default function App() {
       } catch (e) {}
     })();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const doUndoImport = () => {
+  const doUndoImport = async () => {
     const p = undoImport && undoImport.parsed; if (!p) return;
     try {
       if (Array.isArray(p.campaigns))   localStorage.setItem(STORAGE_KEY, JSON.stringify(p.campaigns));
@@ -27042,6 +27154,7 @@ export default function App() {
       if (p.monthResetKey)  localStorage.setItem(MONTH_RESET_KEY, p.monthResetKey);
       if (p.settings && typeof p.settings === "object") Object.entries(p.settings).forEach(([k,v]) => { try { if (typeof v === "string") localStorage.setItem(k, v); } catch(e){} });
       idbClearPreimport();
+      await _flushKvNow(); // persist to IndexedDB before the reload, or the undo is lost
       location.reload();
     } catch (e) { alert("Undo failed: " + (e && e.message)); }
   };
@@ -27144,6 +27257,7 @@ export default function App() {
         await confirm({ title:"✅ Import successful", confirmLabel:"Done", okOnly:true });
         // Revenue locks/backups + pacing history are read once on load, so reload after the
         // user acknowledges to make sure everything shows correctly.
+        try { await _flushKvNow(); } catch {} // persist the imported book to IndexedDB before the reload
         try { location.reload(); } catch {}
       } catch(parseErr) {
         alert("❌ Couldn't read file — it may be corrupted or not a valid tracker export.\n\n" + parseErr.message);
@@ -27427,6 +27541,24 @@ export default function App() {
           </div>
         )}
 
+        {/* Safety-net warning — the big IndexedDB store couldn't start, so the app fell back to the old
+            ~5MB localStorage box. Tell the user plainly: the cap is back, export a backup, flag it. */}
+        {storageFallback && !storageFallbackDismissed && (
+          <div style={{background:lightMode?"#fef2f2":"#2a0e0e",border:`1px solid ${lightMode?"#f87171":"#ef444490"}`,borderRadius:10,padding:"12px 18px",marginBottom:14,display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:10}}>
+            <div style={{display:"flex",alignItems:"center",gap:10}}>
+              <span style={{fontSize:18}}>🛟</span>
+              <div>
+                <div style={{color:lightMode?"#b91c1c":"#fca5a5",fontWeight:700,fontSize:13}}>Storage is running in limited mode</div>
+                <div style={{color:lightMode?"#991b1b":"#f87171",fontSize:11,marginTop:1}}>The big IndexedDB store couldn't start in this browser (common in a private/incognito window), so the tracker is using the old browser box — which has the ~5&nbsp;MB limit. <b>Export a JSON backup now</b> and reopen in a normal window.</div>
+              </div>
+            </div>
+            <div style={{display:"flex",gap:8}}>
+              <button onClick={doExport} style={{background:"#ef4444",border:"none",borderRadius:7,padding:"7px 16px",color:"#fff",fontWeight:700,fontSize:12,cursor:"pointer"}}>↓ Back up now</button>
+              <button onClick={()=>setStorageFallbackDismissed(true)} style={{background:"none",border:`1px solid ${lightMode?"#fca5a5":"#ef444455"}`,borderRadius:7,padding:"7px 12px",color:lightMode?"#b91c1c":"#fca5a5",fontWeight:600,fontSize:12,cursor:"pointer"}}>Dismiss</button>
+            </div>
+          </div>
+        )}
+
         {/* Proactive storage warning — fires at ~80% full so you can act BEFORE saves start failing. */}
         {!saveError && storagePct >= 0.8 && (
           <div style={{background:lightMode?"#fffbeb":"#1a1200",border:`1px solid ${storagePct>=0.92?(lightMode?"#f59e0b":"#f59e0b90"):(lightMode?"#fcd34d":"#f59e0b55")}`,borderRadius:10,padding:"12px 18px",marginBottom:14,display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:10}}>
@@ -27532,22 +27664,29 @@ export default function App() {
             </div>
             {(()=>{
               const used = getStorageBytes();
-              const pct = Math.min(100, used / STORAGE_LIMIT_BYTES * 100);
-              const barCol = pct < 60 ? "#00d48a" : pct < 85 ? (lightMode?"#d97706":"#f59e0b") : "#ef4444";
+              const onIdb = _idbAvailable; // IndexedDB store active → the ~5 MB localStorage cap no longer applies
+              const pct = Math.min(100, used / STORAGE_LIMIT_BYTES * 100); // only shown/used when NOT on IndexedDB
+              const barCol = onIdb ? "#00d48a" : (pct < 60 ? "#00d48a" : pct < 85 ? (lightMode?"#d97706":"#f59e0b") : "#ef4444");
               return (
                 <div style={{background:lightMode?"#ffffff":"#0c1625",border:`1px solid ${lightMode?"#e2e8f0":"#1e293b"}`,borderRadius:10,padding:"14px 16px",marginBottom:14}}>
                   <div style={{display:"flex",alignItems:"baseline",gap:10,flexWrap:"wrap",marginBottom:8}}>
                     <span style={{fontSize:13,fontWeight:800,color:lightMode?"#0f172a":"#edf4ff"}}>💾 Storage</span>
-                    <span style={{fontSize:12,fontWeight:700,color:barCol}}>{fmtBytes(used)} of ~5 MB used</span>
-                    <span style={{fontSize:11,color:lightMode?"#64748b":"#7a9bbf"}}>{pct.toFixed(pct<10?1:0)}%</span>
+                    {onIdb
+                      ? <span style={{fontSize:12,fontWeight:700,color:barCol}}>{fmtBytes(used)} used · IndexedDB</span>
+                      : <span style={{fontSize:12,fontWeight:700,color:barCol}}>{fmtBytes(used)} of ~5 MB used</span>}
+                    {onIdb
+                      ? <span style={{fontSize:11,color:lightMode?"#64748b":"#7a9bbf"}}>no 5 MB cap</span>
+                      : <span style={{fontSize:11,color:lightMode?"#64748b":"#7a9bbf"}}>{pct.toFixed(pct<10?1:0)}%</span>}
                   </div>
-                  <div style={{background:lightMode?"#f1f5f9":"#07101c",borderRadius:5,height:9,overflow:"hidden",marginBottom:8}}>
-                    <div style={{background:barCol,height:"100%",width:Math.max(1.5,pct)+"%",borderRadius:5,transition:"width .2s"}}/>
-                  </div>
+                  {onIdb
+                    ? <div style={{fontSize:11,color:lightMode?"#15803d":"#00d48a",fontWeight:700,marginBottom:8}}>✓ Running on IndexedDB — gigabytes of room. The old ~5 MB browser cap is gone.</div>
+                    : <div style={{background:lightMode?"#f1f5f9":"#07101c",borderRadius:5,height:9,overflow:"hidden",marginBottom:8}}>
+                        <div style={{background:barCol,height:"100%",width:Math.max(1.5,pct)+"%",borderRadius:5,transition:"width .2s"}}/>
+                      </div>}
                   <div style={{fontSize:11,color:lightMode?"#64748b":"#7a9bbf",lineHeight:1.5}}>
                     Everything lives in this browser. Check-in history is capped at ~16 months per campaign, and the activity log and monthly backups are capped too — so this grows slowly. Export a JSON backup regularly (the ↓ JSON button up top); it's a file with no size limit and your safety net if storage is ever cleared.
                   </div>
-                  {pct >= 85 && (
+                  {!onIdb && pct >= 85 && (
                     <div style={{marginTop:8,fontSize:11,fontWeight:700,color:lightMode?"#b91c1c":"#fca5a5"}}>
                       ⚠ Getting full — export a JSON backup now, then use the breakdown below to see what's actually using the space.
                     </div>
@@ -29222,6 +29361,7 @@ class ErrorBoundary extends React.Component {
       if (p.monthlyBackups) set("campaign-tracker-monthly-backups", p.monthlyBackups);
       if (p.monthResetKey)  set("campaign-tracker-last-month-reset", p.monthResetKey);
       if (p.settings && typeof p.settings==="object") Object.entries(p.settings).forEach(([k,v]) => { if (typeof v==="string") set(k,v); });
+      await _flushKvNow(); // persist to IndexedDB before the reload, or the restore is lost
       location.reload();
     } catch(e){ alert("Restore failed: "+(e&&e.message)); this.setState({ busy:false }); }
   }
