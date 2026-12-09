@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/07/2026a";
+const APP_VERSION = "12/09/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -2884,6 +2884,181 @@ function parseIOPdf(text, uris = []) {
   }
 
   return { reference, partner, advertiser, submitted, station, services, clientWebsite, projectionUrl, rawText: text };
+}
+
+// ── CTV media-buy "RECEIPT" IO parser (newer format) ───────────────────────────────────────────────
+// A ctvbuyer-style receipt ("…This receipt shows hard cost, so please do not send it to the client").
+// One receipt = one advertiser program with 1+ line items (tactics), each its own delivery line:
+// "General Audience CTV" → GCTV, "Targeted Display" → TD, "Premium…CTV" → PCTV, "Audience Extension" →
+// AECTV. Each line carries a CLIENT CPM/Budget AND an internal HARD COST CPM/Budget. The tracker books
+// the HARD COST — matches the user's existing entries exactly (contractRate = Hard Cost CPM,
+// contractValue = Hard Cost Budget; e.g. GCTV $14, TD $3.50). Header line is "Station | Client/Partner |
+// Program". pdf.js lays each cell on its own line (label, blank, value), so a value is the next non-blank
+// line after its label. Each line item becomes its own review draft (same queue as Drop IO).
+function parseReceiptIO(text){
+  const raw = String(text||"");
+  const isReceipt = /Hard\s*Cost\s*CPM/i.test(raw) && /Hard\s*Cost\s*Budget/i.test(raw);
+  if(!isReceipt) return { isReceipt:false, drafts:[] };
+  const lines = raw.split("\n").map(l=>l.replace(/ /g," ").trim());
+  const blank = s => !s || /^[\s–—-]*$/.test(s);                 // empty, or a lone dash placeholder
+
+  // Value on the next non-blank line after the first line matching `label` (or an inline remainder).
+  function valAfter(label, from=0, to=lines.length){
+    const re = new RegExp("^"+label.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"i");
+    for(let i=from;i<to;i++){
+      if(re.test(lines[i])){
+        const inline = lines[i].replace(re,"").trim();
+        if(!blank(inline) && /[\d$]|[A-Za-z]{2}/.test(inline)) return inline;
+        for(let k=i+1;k<to;k++){ if(!blank(lines[k])) return lines[k]; }
+        return "";
+      }
+    }
+    return "";
+  }
+  // Description can wrap several lines; collect until the next known field label.
+  function descAfter(from, to){
+    const stops = /^(Age|Household Income|Gender|Behaviors|ZIP codes|Creatives|Audience|Start and End|Gross Impressions|CPM|Budget|Hard Cost|Total|Contact|Sold By)/i;
+    let i=-1; for(let k=from;k<to;k++){ if(/^Description/i.test(lines[k])){ i=k; break; } }
+    if(i<0) return "";
+    const out=[];
+    for(let k=i+1;k<to;k++){ if(blank(lines[k])) continue; if(stops.test(lines[k])) break; out.push(lines[k]); if(out.length>=4) break; }
+    return out.join(" ");
+  }
+  // First numeric token only — "$11,697 (25% of budget)" → 11697, NOT 1169725. Trailing parentheticals
+  // (percentages, labels) carry their own digits, so grab the leading number and stop.
+  const money = s => { const m=String(s||"").match(/-?[\d,]+(?:\.\d+)?/); return m?parseFloat(m[0].replace(/,/g,"")):0; };
+  const int   = s => { const m=String(s||"").match(/[\d,]+/); return m?parseInt(m[0].replace(/,/g,""),10):0; };
+  function datesOf(s){
+    const m=String(s||"").match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})\s*(?:to|-|–|—|through)\s*(\d{1,2})\/(\d{1,2})\/(\d{2,4})/i);
+    const iso=(mo,da,yr)=>{let y=+yr; if(y<100)y+=2000; return `${y}-${String(+mo).padStart(2,"0")}-${String(+da).padStart(2,"0")}`;};
+    return m ? { start:iso(m[1],m[2],m[3]), end:iso(m[4],m[5],m[6]) } : { start:"", end:"" };
+  }
+  const monthsBetween = (a,b) => { if(!a||!b) return 1; const [ay,am]=a.split("-").map(Number),[by,bm]=b.split("-").map(Number); return Math.max(1,(by-ay)*12+(bm-am)+1); };
+
+  // Campaign-level fields (parsed once from the top of the receipt)
+  const header = lines.find(l=>/\|.*\|/.test(l)) || "";
+  const hp = header.split("|").map(s=>s.trim());
+  const clientPartner = valAfter("Client / Partner") || (hp[1]||"");
+  const station       = valAfter("Station and City") || (hp[0]||"");
+  let program = (hp[2]||"") || valAfter("Advertiser and Program");
+  program = program.replace(/,\s*(Audience Extension|Targeted Display|General Audience CTV|Premium[^,]*CTV)\s*$/i,"").trim();
+  const submitted = valAfter("Submission Date");
+  // Notes & Instructions is often empty; guard against valAfter walking into the next section header.
+  let notes = valAfter("Notes and Instructions");
+  if(/^(Contact|Sold By|Email|Total|Hard Cost|Product Description)\b/i.test(notes)) notes = "";
+  let clientWebsite = valAfter("Client Website"); if(blank(clientWebsite)||!/^https?:|\w\.\w/i.test(clientWebsite)) clientWebsite="";
+  const zipLine = lines.find(l=>/^\d{5}(,|\s|$)/.test(l)) || "";
+  const region = /^96[78]/.test(zipLine.replace(/\D/g,"").slice(0,4)) ? "Hawaii" : "";
+  const mediaPartner = [clientPartner, station, region].filter(Boolean).join(" - ");
+  const stamp = (submitted && /\d{1,2}\/\d{1,2}\/\d{4}/.test(submitted)) ? submitted.match(/\d{1,2}\/\d{1,2}\/\d{4}/)[0]
+    : (()=>{ const [y,m,d]=(new Date().toISOString().slice(0,10)).split("-"); return `${m}/${d}/${y}`; })();
+
+  // Tactic line → Zeus platform code. Order matters: specific streaming/search tactics are matched
+  // BEFORE the generic "ctv"/"display" fallbacks. Each premium service is its OWN platform button
+  // (NFLX, AMZN…) so same-named lines stay distinguishable by platform — per the user's convention.
+  function platformOf(tac){
+    const s=(tac||"").toLowerCase();
+    if(/\bsem\b|paid search|search engine marketing/.test(s)) return "SEM";
+    if(/instream|in-?stream|pre-?roll/.test(s)) return "TDV";                 // Trade Desk video
+    if(/netflix/.test(s)) return "NFLX";
+    if(/amazon\s+ron/.test(s)) return "AMZNR";
+    if(/amazon/.test(s)) return "AMZN";                                       // Amazon Prime Video
+    if(/hulu/.test(s)) return "HULU";
+    if(/disney/.test(s)) return "DSNY";
+    if(/peacock/.test(s)) return "PCOK";
+    if(/general\s+audience\s+ctv|general\s+ctv/.test(s)) return "GCTV";       // Madhive general CTV
+    if(/premium.*ctv|premium ctv|\bpctv\b/.test(s)) return "PCTV";
+    if(/audience extension|aectv/.test(s)) return "AECTV";
+    if(/\bctv\b|tvsci|\bott\b|television/.test(s)) return "CTV";              // generic / tvSci CTV
+    if(/display/.test(s)) return "TD";
+    if(/youtube|\byt\b/.test(s)) return "YT";
+    return "";   // unknown tactic → blank platform, user picks it in the review modal
+  }
+
+  // Each line item owns a "Start and End" label; its tactic is the nearest non-blank line above it.
+  const seIdx=[]; lines.forEach((l,i)=>{ if(/^Start and End/i.test(l)) seIdx.push(i); });
+  const drafts=[];
+  const kFmt = n => n>=1000 ? `${(n/1000).toFixed(n%1000?1:0)}K` : String(n);
+  seIdx.forEach((si,n)=>{
+    const to = (n+1<seIdx.length) ? seIdx[n+1] : lines.length;
+    let tac=""; for(let k=si-1;k>=0;k--){ if(!blank(lines[k])){ tac=lines[k]; break; } }
+    const d = datesOf(valAfter("Start and End", si, to));
+    const platform = platformOf(tac);
+    const months = monthsBetween(d.start, d.end);
+    const audience = descAfter(si,to) || valAfter("Audience", si, to);
+    const viaTvSci = /tvsci/i.test(tac);
+
+    // ── SEM (and any fee-based line): no impressions/CPM — just Ad Spend + a management fee. The GOAL is
+    // the ad spend (what to spend in-platform); contractValue is the client contract TOTAL (ad spend +
+    // mgmt fee = the receipt's client Budget); the fee itself lands in the dedicated managementFee field.
+    if(platform === "SEM" || (!int(valAfter("Gross Impressions", si, to)) && money(valAfter("Ad Spend", si, to)))){
+      const adSpend = money(valAfter("Ad Spend", si, to));
+      const feeRaw  = valAfter("Management Fee", si, to);
+      const mgmtFee = money(feeRaw);
+      const feePct  = (String(feeRaw).match(/\(([^)]*)\)/)||[])[1] || "";
+      const clientBudget = money(valAfter("Budget", si, to));
+      const hcBudget = money(valAfter("Hard Cost Budget", si, to));
+      const total = clientBudget>0 ? clientBudget : (adSpend + mgmtFee);
+      const perMo = months>0 ? Math.round(adSpend/months) : adSpend;
+      const semHist=[];
+      if(adSpend) semHist.push(`Ad spend $${adSpend.toLocaleString()}`);
+      if(mgmtFee) semHist.push(`Mgmt fee $${mgmtFee.toLocaleString()}${feePct?` (${feePct})`:""}`);
+      if(total)   semHist.push(`Contract total $${total.toLocaleString()}`);
+      if(hcBudget) semHist.push(`Hard cost $${hcBudget.toLocaleString()}`);
+      if(notes)   semHist.push(notes);
+      drafts.push({
+        mediaPartner,
+        campaignName: program,
+        platform: platform || "SEM",
+        dealType: "",
+        goal: adSpend>0 ? `$${adSpend.toLocaleString()} Media Spend` : "",
+        contractRate: "",
+        contractValue: total>0 ? total.toFixed(2) : "",
+        managementFee: mgmtFee>0 ? String(mgmtFee) : "",
+        startDate: d.start, endDate: d.end,
+        status: "",
+        monthlyFlight: false,
+        note1: (adSpend>0 && months>0) ? `$${perMo.toLocaleString()}/Mo` : "",
+        note2: "",
+        geoTarget: region ? region.toLowerCase() : "",
+        targetAudience: audience || "",
+        clientWebsite,
+        history: semHist.length ? `${stamp} — From IO: ${semHist.join(" · ")}` : "",
+      });
+      return;
+    }
+
+    // ── CPM line (CTV / streaming / video / display): book the HARD COST (rate = Hard Cost CPM,
+    // contractValue = Hard Cost Budget). goal = gross impressions; note1 = monthly pacing.
+    const goal = int(valAfter("Gross Impressions", si, to));
+    const hcCpm = money(valAfter("Hard Cost CPM", si, to));
+    const hcBudget = money(valAfter("Hard Cost Budget", si, to));
+    const perMo = months>0 ? Math.round(goal/months) : goal;
+    const note1 = goal>0 ? `${kFmt(perMo)}/Mo` : "";
+    const cv = hcBudget>0 ? hcBudget : (goal&&hcCpm?goal*hcCpm/1000:0);
+    const hist=[];
+    if(goal>0) hist.push(`${perMo.toLocaleString()} imp/mo`);
+    if(viaTvSci) hist.push("CTV via tvSci (not CTVBuyer)");
+    if(notes) hist.push(notes);
+    drafts.push({
+      mediaPartner,
+      campaignName: program,
+      platform,
+      dealType: "CPM",
+      goal: goal>0?String(goal):"",
+      contractRate: hcCpm>0?String(hcCpm):"",
+      contractValue: cv>0?cv.toFixed(2):"",
+      startDate: d.start, endDate: d.end,
+      status: "",
+      monthlyFlight: true,
+      note1, note2: "",
+      geoTarget: region ? region.toLowerCase() : "",
+      targetAudience: audience || "",
+      clientWebsite,
+      history: hist.length ? `${stamp} — From IO: ${hist.join(" · ")}` : "",
+    });
+  });
+  return { isReceipt:true, drafts, partner: clientPartner, advertiser: program, submitted, reference:"", station };
 }
 
 // Build draft campaign objects from parsed IO data.
@@ -25582,6 +25757,21 @@ function AppInner() {
           const base = Array.isArray(prev) ? prev : [];
           const merged = [...base, ...proposal.drafts];
           setPdfMeta({ reference:"", partner: proposal.partner || "", advertiser: proposal.client, submitted: proposal.submitted, fileName: file.name, _initialCount: merged.length, lowConfidence:false, isProposal:true });
+          setPdfDraftIdx(base.length);
+          return merged;
+        });
+        if (!silent) setPdfQueueOpen(true);
+        setPdfProcessing(false);
+        return;
+      }
+      // CTV "receipt" IO (newer ctvbuyer format) — auto-detected (hard-cost columns). Each line item
+      // (General Audience CTV → GCTV, Targeted Display → TD, …) becomes its own review draft.
+      const receipt = parseReceiptIO(text);
+      if (receipt.isReceipt && receipt.drafts.length) {
+        setPdfDrafts(prev => {
+          const base = Array.isArray(prev) ? prev : [];
+          const merged = [...base, ...receipt.drafts];
+          setPdfMeta({ reference:"", partner: receipt.partner||"", advertiser: receipt.advertiser||"", submitted: receipt.submitted||"", fileName: file.name, _initialCount: merged.length, lowConfidence:false });
           setPdfDraftIdx(base.length);
           return merged;
         });
