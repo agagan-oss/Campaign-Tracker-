@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/10/2026a";
+const APP_VERSION = "12/10/2026b";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -10887,14 +10887,20 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
       if (!inView(c)) return;
       if (isFlightRow(row)) return;            // flights live on the ✈ Flights tab
       if (stallIds.has(c.id) || lineIds.has(c.id)) return;
-      if (!reasonsOf(row).includes("dark")) return;   // same signal as the "Went dark" Trouble chip
+      if (!reasonsOf(row).includes("dark")) return;   // same "served 0 yesterday" signal as the Trouble chip
       const info = lastDeliveredFromSeries(c, pacingNow());
-      const lastK = info ? info.lastK : 0;
-      const key = qdarkKey(c.id, lastK);
+      if (!info) return;
+      // darkDays = COMPLETED days with zero delivery, excluding today (today may just be not-yet-imported).
+      // (info.days counts calendar days since the last delivery; today itself isn't a finished dark day.)
+      const darkDays = info.days - 1;
+      // Require 2 full dark days before flagging — a single quiet day is usually just a day not yet
+      // checked in (Austin doesn't import every day), so wait for the second to cut false alarms.
+      if (darkDays < 2) return;
+      const key = qdarkKey(c.id, info.lastK);
       if (isDismissed(key)) return;
-      out.push({ c, key, lastDays: info ? info.days : null, lastDisp: info ? info.dateDisp : null });
+      out.push({ c, key, darkDays, lastDisp: info.dateDisp });
     });
-    out.sort((a, b) => (b.lastDays || 0) - (a.lastDays || 0));
+    out.sort((a, b) => (b.darkDays || 0) - (a.darkDays || 0));
     return out;
   })();
 
@@ -13203,7 +13209,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
       <div style={{background:lightMode?"#fff7ed":"#1a0f00",border:`1px solid ${lightMode?"#fdba74":"#f9731640"}`,borderRadius:9,padding:"10px 14px",marginBottom:12}}>
         <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:(quietLines.length||quietAds.length||quietCampaigns.length)?8:0,flexWrap:"wrap"}}>
           <span style={{fontSize:12,fontWeight:800,color:lightMode?"#c2410c":"#fb923c"}}>🚩 Stopped Delivering ({quietLines.length+quietAds.length+quietCampaigns.length})</span>
-          <span style={{fontSize:10,color:lmTxtS}}>A campaign, line, or ad that stopped delivering while still in flight — easy to miss. Campaigns = served 0 yesterday; lines = no new impressions since your last check-in; ads = since your last creative import.</span>
+          <span style={{fontSize:10,color:lmTxtS}}>A campaign, line, or ad that stopped delivering while still in flight — easy to miss. Campaigns = no delivery for 2+ days; lines = no new impressions since your last check-in; ads = since your last creative import.</span>
         </div>
         {(quietLines.length+quietAds.length+quietCampaigns.length)===0 && <div style={{fontSize:11,color:lmTxtS}}>Nothing has gone quiet — every campaign, line, and ad is still delivering. (Dismissed alerts stay hidden until it delivers again or a new creative report is dropped.)</div>}
         {/* Whole campaigns that went dark (served 0 yesterday). Catches single-line campaigns with no
@@ -13215,7 +13221,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
               <span style={{...vBadge(PLT_COLORS[q.c.platform]||PLT_COLORS.default),borderRadius:3,padding:"1px 5px",fontSize:9,fontWeight:700,flexShrink:0}}>{q.c.platform}</span>
               <span style={{fontSize:12,fontWeight:700,color:lmTxt,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:280}} title={q.c.campaignName.trim()}>{q.c.campaignName.trim()}</span>
               <span style={{fontSize:10,fontWeight:700,color:lightMode?"#dc2626":"#f87171",background:lightMode?"#fee2e2":"#3a0010",border:`1px solid ${lightMode?"#fca5a5":"#7f1d1d"}`,borderRadius:5,padding:"2px 7px",whiteSpace:"nowrap"}}>
-                served 0 yesterday{q.lastDisp?` · last delivered ${q.lastDisp}`:""}{q.lastDays!=null&&q.lastDays>=1?` · ${q.lastDays} day${q.lastDays!==1?"s":""} ago`:""}
+no delivery for {q.darkDays} days{q.lastDisp?` · last delivered ${q.lastDisp}`:""}
               </span>
               <button onClick={()=>dismissQuietItem(q.key)} title="Dismiss — stays hidden until this campaign delivers again"
                 style={{marginLeft:"auto",background:"none",border:`1px solid ${lmBrd}`,borderRadius:5,color:lmTxtM,fontSize:10,padding:"2px 8px",cursor:"pointer",flexShrink:0}}>Dismiss</button>
