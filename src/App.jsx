@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/09/2026a";
+const APP_VERSION = "12/10/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -2211,6 +2211,21 @@ function yesterdayFromSeries(c, now) {
   const kind = pacingMetricFor(c.platform, c.dealType);
   const value = kind === "views" ? yb.vv : kind === "spend" ? yb.s : yb.i;
   return { value, est: !!yb.est, dateKey: yStart };
+}
+
+// Last calendar day a campaign actually delivered its pacing metric (impr/views/spend > 0), plus how
+// many days ago that was. Powers the "stopped serving" overlay's "last delivered MM/DD · N days ago".
+function lastDeliveredFromSeries(c, now) {
+  const _now = now || pacingNow();
+  const ds = buildDeliverySeries(c.metricSeries, c.startDate, _now);
+  if (!ds.daily.length) return null;
+  const kind = pacingMetricFor(c.platform, c.dealType);
+  let lastK = null;
+  ds.daily.forEach(b => { const v = kind === "views" ? b.vv : kind === "spend" ? b.s : b.i; if (v > 0) lastK = b.k; });
+  if (lastK == null) return null;
+  const today = new Date(_now.getFullYear(), _now.getMonth(), _now.getDate()); today.setHours(0,0,0,0);
+  const dt = new Date(lastK);
+  return { lastK, days: Math.round((today - lastK) / 86400000), dateDisp: `${dt.getMonth()+1}/${dt.getDate()}` };
 }
 
 
@@ -10699,6 +10714,9 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
   // they always agree on the key.
   const stallKey = (c) => `stall::${c.id}::${parseInt(c.impressions)||0}`;
   const qlineKey = (cid, name, curImpr) => `qline::${cid}::${name}::${curImpr}`;
+  // Whole-campaign "went dark" dismissal — signature keyed on the last-delivered day so it re-surfaces
+  // if the campaign starts delivering again (new last-delivered day → new key).
+  const qdarkKey = (cid, lastK) => `qdark::${cid}::${lastK||0}`;
   const qadKey   = (cid, name, sig) => `qad::${cid}::${name}::${sig}`;
   const anomKey  = (cid, metric, type) => `anom::${cid}::${metric}::${type}`;
   // Back-compat shims so existing call sites keep working; each builds the right signature key.
@@ -10850,6 +10868,33 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
     });
     // Most days-flat first, then biggest share of the campaign
     out.sort((a, b) => (b.daysFlat || 0) - (a.daysFlat || 0) || b.share - a.share);
+    return out;
+  })();
+
+  // ── Whole-campaign "went dark" detection ──────────────────────────────────────
+  // The line-level check above only fires when a campaign carries per-line BREAKDOWN sub-data
+  // (TVsci ad-groups, Madhive, etc.) — most single-line campaigns have none, so a line like Browns
+  // Instream that simply stops serving was invisible to this panel even though the "Went dark" Trouble
+  // flag caught it. This surfaces those whole campaigns in the SAME panel, using the exact same "dark"
+  // signal the Trouble flag uses (served 0 yesterday, active + in-flight + has delivered), and shows how
+  // long it's been dark. Campaigns already flagged as stalled, or shown as a line above, are skipped.
+  const quietCampaigns = (() => {
+    const stallIds = new Set(noActivityRows.map(r => r.c.id));
+    const lineIds  = new Set(quietLines.map(q => q.c.id));
+    const out = [];
+    filtered.forEach(row => {
+      const c = row.c;
+      if (!inView(c)) return;
+      if (isFlightRow(row)) return;            // flights live on the ✈ Flights tab
+      if (stallIds.has(c.id) || lineIds.has(c.id)) return;
+      if (!reasonsOf(row).includes("dark")) return;   // same signal as the "Went dark" Trouble chip
+      const info = lastDeliveredFromSeries(c, pacingNow());
+      const lastK = info ? info.lastK : 0;
+      const key = qdarkKey(c.id, lastK);
+      if (isDismissed(key)) return;
+      out.push({ c, key, lastDays: info ? info.days : null, lastDisp: info ? info.dateDisp : null });
+    });
+    out.sort((a, b) => (b.lastDays || 0) - (a.lastDays || 0));
     return out;
   })();
 
@@ -13016,7 +13061,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
             {[
               {on:showMoM,        set:setShowMoM,        label:"📅 vs Last Month",     desc:"Delivery vs the same point last month"},
               ...(lastBackup?[{on:showLastMonth, set:setShowLastMonth, label:"🗓️ Last Month recap", desc:`${lastBackup.label}'s final results`}]:[]),
-              {on:showQuietLines, set:setShowQuietLines, label:"🚩 Quiet Lines & Ads", desc:"Lines/ads that stopped delivering (auto-flags when found)", badge:quietLines.length+quietAds.length},
+              {on:showQuietLines, set:setShowQuietLines, label:"🚩 Stopped Delivering", desc:"Campaigns/lines/ads that stopped delivering (auto-flags when found)", badge:quietLines.length+quietAds.length+quietCampaigns.length},
               {on:showForecast,   set:setShowForecast,   label:"📈 Forecast",          desc:"Projected end-of-month finish"},
               {on:showAnomalies,  set:setShowAnomalies,  label:"🔍 Anomalies",         desc:"Abnormal daily delivery", badge:anomalyCount},
             ].map((it,ix)=>(
@@ -13154,13 +13199,29 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
         Catches a single ad line that stopped even while its parent campaign keeps running (e.g. a
         retargeting set that shut off). Dismissible per line. The toolbar toggle still opens it manually
         (to show the "nothing quiet" all-clear) but is no longer required for a real alert to appear. */}
-    {(showQuietLines || quietLines.length>0 || quietAds.length>0) && (
+    {(showQuietLines || quietLines.length>0 || quietAds.length>0 || quietCampaigns.length>0) && (
       <div style={{background:lightMode?"#fff7ed":"#1a0f00",border:`1px solid ${lightMode?"#fdba74":"#f9731640"}`,borderRadius:9,padding:"10px 14px",marginBottom:12}}>
-        <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:(quietLines.length||quietAds.length)?8:0,flexWrap:"wrap"}}>
-          <span style={{fontSize:12,fontWeight:800,color:lightMode?"#c2410c":"#fb923c"}}>🚩 A Line Stopped Delivering ({quietLines.length+quietAds.length})</span>
-          <span style={{fontSize:10,color:lmTxtS}}>A line or ad stopped delivering while its campaign keeps running — easy to miss. Counts are since your last check-in (lines) or last creative import (ads).</span>
+        <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:(quietLines.length||quietAds.length||quietCampaigns.length)?8:0,flexWrap:"wrap"}}>
+          <span style={{fontSize:12,fontWeight:800,color:lightMode?"#c2410c":"#fb923c"}}>🚩 Stopped Delivering ({quietLines.length+quietAds.length+quietCampaigns.length})</span>
+          <span style={{fontSize:10,color:lmTxtS}}>A campaign, line, or ad that stopped delivering while still in flight — easy to miss. Campaigns = served 0 yesterday; lines = no new impressions since your last check-in; ads = since your last creative import.</span>
         </div>
-        {(quietLines.length+quietAds.length)===0 && <div style={{fontSize:11,color:lmTxtS}}>Nothing has gone quiet — every line and ad is still delivering since its last check-in. (Dismissed alerts stay hidden until that line/ad delivers again or a new creative report is dropped.)</div>}
+        {(quietLines.length+quietAds.length+quietCampaigns.length)===0 && <div style={{fontSize:11,color:lmTxtS}}>Nothing has gone quiet — every campaign, line, and ad is still delivering. (Dismissed alerts stay hidden until it delivers again or a new creative report is dropped.)</div>}
+        {/* Whole campaigns that went dark (served 0 yesterday). Catches single-line campaigns with no
+            per-line breakdown — the common case the line check below can't see. */}
+        {quietCampaigns.length>0 && <div style={{fontSize:10,fontWeight:700,color:lightMode?"#9a3412":"#fdba74",textTransform:"uppercase",letterSpacing:"0.06em",marginBottom:4,display:"flex",alignItems:"center",gap:8}}>Campaigns ({quietCampaigns.length}){quietCampaigns.length>1 && <button onClick={()=>dismissAll(quietCampaigns.map(q=>q.key))} title="Dismiss all these campaigns until they deliver again" style={{background:"none",border:`1px solid ${lightMode?"#fdba74":"#f9731660"}`,borderRadius:5,color:lightMode?"#c2410c":"#fb923c",fontSize:9,fontWeight:700,padding:"1px 8px",cursor:"pointer",textTransform:"none",letterSpacing:0}}>Dismiss all</button>}</div>}
+        {quietCampaigns.length>0 && <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:(quietLines.length||quietAds.length)?10:0}}>
+          {quietCampaigns.map((q)=>(
+            <div key={q.c.id+"::dark"} style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",padding:"7px 10px",background:lmBg,border:`1px solid ${lmBrdR}`,borderRadius:7}}>
+              <span style={{...vBadge(PLT_COLORS[q.c.platform]||PLT_COLORS.default),borderRadius:3,padding:"1px 5px",fontSize:9,fontWeight:700,flexShrink:0}}>{q.c.platform}</span>
+              <span style={{fontSize:12,fontWeight:700,color:lmTxt,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:280}} title={q.c.campaignName.trim()}>{q.c.campaignName.trim()}</span>
+              <span style={{fontSize:10,fontWeight:700,color:lightMode?"#dc2626":"#f87171",background:lightMode?"#fee2e2":"#3a0010",border:`1px solid ${lightMode?"#fca5a5":"#7f1d1d"}`,borderRadius:5,padding:"2px 7px",whiteSpace:"nowrap"}}>
+                served 0 yesterday{q.lastDisp?` · last delivered ${q.lastDisp}`:""}{q.lastDays!=null&&q.lastDays>=1?` · ${q.lastDays} day${q.lastDays!==1?"s":""} ago`:""}
+              </span>
+              <button onClick={()=>dismissQuietItem(q.key)} title="Dismiss — stays hidden until this campaign delivers again"
+                style={{marginLeft:"auto",background:"none",border:`1px solid ${lmBrd}`,borderRadius:5,color:lmTxtM,fontSize:10,padding:"2px 8px",cursor:"pointer",flexShrink:0}}>Dismiss</button>
+            </div>
+          ))}
+        </div>}
         {quietLines.length>0 && <div style={{fontSize:10,fontWeight:700,color:lightMode?"#9a3412":"#fdba74",textTransform:"uppercase",letterSpacing:"0.06em",marginBottom:4,display:"flex",alignItems:"center",gap:8}}>Lines ({quietLines.length}){quietLines.length>1 && <button onClick={()=>dismissAll(quietLines.map(q=>q.key))} title="Dismiss all these lines until they deliver again" style={{background:"none",border:`1px solid ${lightMode?"#fdba74":"#f9731660"}`,borderRadius:5,color:lightMode?"#c2410c":"#fb923c",fontSize:9,fontWeight:700,padding:"1px 8px",cursor:"pointer",textTransform:"none",letterSpacing:0}}>Dismiss all</button>}</div>}
         <div style={{display:"flex",flexDirection:"column",gap:6}}>
           {quietLines.map((q)=>(
