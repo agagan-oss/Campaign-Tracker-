@@ -45,7 +45,7 @@ const CSV_MAPPINGS_KEY = "campaign-tracker-csv-mappings";
 function platformToFileSource(platform){
   if(["FB","FBV","IG"].includes(platform)) return "Facebook/Meta";
   if(platform==="SP") return "Snapchat";
-  if(["TD","TDV","TDA","CTV","OTT","OTTD"].includes(platform)) return "TradeDesk";
+  if(["TD","TDV","TDA","TDBP","CTV","OTT","OTTD"].includes(platform)) return "TradeDesk";
   if(platform==="DSP") return "DSP";
   if(["SEM","YT"].includes(platform)) return "Google";
   if(["GCTV","PCTV","AECTV"].includes(platform)) return "Madhive";
@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/10/2026b";
+const APP_VERSION = "12/13/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -142,6 +142,12 @@ async function bootHydrateKv(){
       for(let i=0;i<real.length;i++){ const k=real.key(i); if(_isZeusKey(k)){ const v=real.getItem(k); if(v!=null){ _memCache.set(k,v); _dirty.add(k); } } }
       if(_dirty.size) await _flushKvNow();
     }
+    // PLT_COLORS / PLATFORM_VENDOR were frozen at module-load from an EMPTY store (hydration hadn't run yet),
+    // so a user's CUSTOM platform colors + vendor groups were being ignored — every custom tactic (TDBP,
+    // LINKEDIN, CSCTV…) fell back to the gray default everywhere, including the check-in picker badge (Austin).
+    // Now that the store is hydrated, re-merge them in place so the real colors apply app-wide. Guarded so a
+    // bad config can never break hydration.
+    try{ const _cp=loadCustomPlatforms(); if(_cp){ if(_cp.colors) Object.assign(PLT_COLORS,_cp.colors); if(_cp.vendors) Object.assign(PLATFORM_VENDOR,_cp.vendors); } }catch(e){}
     db.close();
     try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
   }catch(e){ _idbAvailable=false; } // IDB unavailable → shim falls back to window.localStorage (old behavior, 5MB cap)
@@ -1290,7 +1296,7 @@ function freshenRestoredMetrics(c) {
 // SOURCE_PLATFORMS map used by ReassignLineModal).
 const PLATFORM_SNAPSHOT_FIELD = {
   FB:"metaSnapshots", FBV:"metaSnapshots", IG:"metaSnapshots",
-  TD:"ttdSnapshots", TDV:"ttdSnapshots", TDA:"ttdSnapshots", CTV:"ttdSnapshots", OTT:"ttdSnapshots", OTTD:"ttdSnapshots",
+  TD:"ttdSnapshots", TDV:"ttdSnapshots", TDA:"ttdSnapshots", TDBP:"ttdSnapshots", CTV:"ttdSnapshots", OTT:"ttdSnapshots", OTTD:"ttdSnapshots",
   // Madhive (GCTV/PCTV/AECTV) rides the ttdSnapshots slot — its platforms never collide with a
   // TradeDesk campaign, so its per-line breakdown surfaces through the same pacing viewer + MTD readers.
   GCTV:"ttdSnapshots", PCTV:"ttdSnapshots", AECTV:"ttdSnapshots",
@@ -13657,7 +13663,7 @@ function ReassignLineModal({ target, campaigns, lightMode, onCancel, onConfirm }
   const _lm = lightMode;
   const SOURCE_PLATFORMS = {
     metaSnapshots:   ["FB","FBV","IG"],
-    ttdSnapshots:    ["TD","TDV","TDA","CTV","OTT","OTTD","GCTV","PCTV","AECTV"], // TradeDesk CTV + Madhive (shares this snapshot slot)
+    ttdSnapshots:    ["TD","TDV","TDA","TDBP","CTV","OTT","OTTD","GCTV","PCTV","AECTV"], // TradeDesk CTV (+ Blended Premium TDBP) + Madhive (shares this snapshot slot)
     dspSnapshots:    ["DSP"],
     googleSnapshots: ["SEM","YT"],
     snapSnapshots:   ["SP"],
@@ -17629,14 +17635,15 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     return s.trim();
   }
 
-  // TradeDesk-only platforms — the data source platforms this file can map to
-  const TTD_PLATFORMS = new Set(["TD", "TDV", "TDA", "CTV", "OTT", "OTTD"]);
+  // TradeDesk-only platforms — the data source platforms this file can map to.
+  // TDBP = Blended Premium, a custom TradeDesk tactic — must be here or a TradeDesk file can't map to it.
+  const TTD_PLATFORMS = new Set(["TD", "TDV", "TDA", "TDBP", "CTV", "OTT", "OTTD"]);
 
   // Source → platform class map — restricts fuzzy matching to only campaigns that can appear in each file type.
   // A Google CSV should NEVER match a TD campaign; a Facebook CSV should NEVER match a SEM campaign.
   // This is the primary guard against cross-platform false matches (e.g. Netflix TD → Pearl Hawaii CTV).
   const SOURCE_PLATFORMS = {
-    "TradeDesk":     new Set(["TD","TDV","TDA","CTV","OTT","OTTD"]),
+    "TradeDesk":     new Set(["TD","TDV","TDA","TDBP","CTV","OTT","OTTD"]),
     "Google":        new Set(["SEM","YT"]),
     "Facebook/Meta": new Set(["FB","FBV","IG"]),
     "Snapchat":      new Set(["SP"]),
