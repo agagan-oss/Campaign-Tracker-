@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/15/2026a";
+const APP_VERSION = "12/15/2026b";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -2992,6 +2992,8 @@ function parseReceiptIO(text){
   // part before any ", DBA" alias). This is the campaign name.
   let program = (hp[2]||"") || (valAfter("Advertiser and Program").split(/\s*,\s*/)[0]||"");
   program = program.replace(/,\s*(Audience Extension|Targeted Display|General Audience CTV|Premium[^,]*CTV)\s*$/i,"").trim();
+  // IO number — "IO-100037" in the header/footer → goes into each draft's IO # box.
+  const ioNum = (raw.match(/\bIO[-\s]?#?\s*(\d{4,})/i) || [])[1] || "";
   const submitted = valAfter("Submission Date");
   // Notes & Instructions is often empty; guard against valAfter walking into the next section header.
   let notes = valAfter("Notes and Instructions");
@@ -3079,6 +3081,7 @@ function parseReceiptIO(text){
         targetAudience: audience || "",
         audienceName: audienceName || "",
         needsCreative,
+        ioNumber: ioNum,
         clientWebsite,
         history: semHist.length ? `${stamp} — From IO: ${semHist.join(" · ")}` : "",
       });
@@ -3113,11 +3116,12 @@ function parseReceiptIO(text){
       targetAudience: audience || "",
       audienceName: audienceName || "",
       needsCreative,
+      ioNumber: ioNum,
       clientWebsite,
       history: hist.length ? `${stamp} — From IO: ${hist.join(" · ")}` : "",
     });
   });
-  return { isReceipt:true, drafts, partner: clientPartner, advertiser: program, submitted, reference:"", station };
+  return { isReceipt:true, drafts, partner: clientPartner, advertiser: program, submitted, reference: ioNum, station };
 }
 
 // Build draft campaign objects from parsed IO data.
@@ -25891,7 +25895,7 @@ function AppInner() {
         setPdfDrafts(prev => {
           const base = Array.isArray(prev) ? prev : [];
           const merged = [...base, ...receipt.drafts];
-          setPdfMeta({ reference:"", partner: receipt.partner||"", advertiser: receipt.advertiser||"", submitted: receipt.submitted||"", fileName: file.name, _initialCount: merged.length, lowConfidence:false });
+          setPdfMeta({ reference: receipt.reference||"", partner: receipt.partner||"", advertiser: receipt.advertiser||"", submitted: receipt.submitted||"", fileName: file.name, _initialCount: merged.length, lowConfidence:false });
           setPdfDraftIdx(base.length);
           return merged;
         });
