@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/15/2026d";
+const APP_VERSION = "12/15/2026e";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -951,13 +951,13 @@ const REMINDER_TYPES = [
   { value:"budget-check", label:"💰 Budget Check",    color:"#f97316" },
 ];
 const STATUS_CFG = {
-  "active":        { label:"Active",        color:"#00d48a", bg:"#00200f" },
-  "pacing-ahead":  { label:"Pacing Ahead",  color:"#f97316", bg:"#151000" },
-  "pacing-behind": { label:"Pacing Behind", color:"#fde047", bg:"#151a00" },
-  "off":           { label:"Off",           color:"#ef4444", bg:"#1a0808" },
-  "paused":        { label:"Paused",        color:"#f59e0b", bg:"#1a1200" },
-  "close-to-goal": { label:"Close to Goal", color:"#00e5c0", bg:"#00201a" },
-  "":              { label:"Pending",       color:"#a855f7", bg:"#071420" },
+  "active":        { label:"Active",        color:"#22c55e", bg:"#0a1f14" },
+  "pacing-ahead":  { label:"Pacing Ahead",  color:"#f97316", bg:"#1a1005" },
+  "pacing-behind": { label:"Pacing Behind", color:"#eab308", bg:"#191505" },
+  "off":           { label:"Off",           color:"#ef4444", bg:"#1f0d0d" },
+  "paused":        { label:"Paused",        color:"#f59e0b", bg:"#1c1206" },
+  "close-to-goal": { label:"Close to Goal", color:"#2dd4bf", bg:"#0a1f1d" },
+  "":              { label:"Pending",       color:"#94a3b8", bg:"#121823" },
 };
 // A "stopped" campaign — turned off OR temporarily paused. Both are NOT-delivering states, so they're
 // grouped together (out of the active pacing list, into the Off/Paused section, off for revenue).
@@ -5473,9 +5473,11 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
   });
   const iS = {width:"100%",background:_lm?"#f8fafc":"#162236",border:`1px solid ${_lm?"#e2e8f0":"#334155"}`,borderRadius:6,padding:"7px 10px",color:_lm?"#0f172a":"#d8eaf8",fontSize:13,boxSizing:"border-box"};
   const row = (key,label,type="text") => (
-    <div style={{marginBottom:12}}>
+    <div style={{marginBottom:9}}>
       <label style={{display:"block",fontSize:10,color:_lm?"#475569":"#7a9bbf",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>{label}</label>
-      {key==="status" ? <select value={f.status||""} onChange={e=>set("status",e.target.value)} style={iS}>{Object.entries(STATUS_CFG).map(([k,v])=><option key={k} value={k}>{v.label}</option>)}</select>
+      {key==="status" ? (()=>{ const sc=STATUS_CFG[f.status||""]; const st=sc?{color:sc.color,borderColor:sc.color+"66",fontWeight:700}:{}; return (
+        <select value={f.status||""} onChange={e=>set("status",e.target.value)} style={{...iS,...st}}>{Object.entries(STATUS_CFG).map(([k,v])=><option key={k} value={k} style={{color:v.color,background:_lm?"#ffffff":"#0e1a2e",fontWeight:700}}>{v.label}</option>)}</select>
+      ); })()
       :key==="platform" ? <select value={f.platform} onChange={e=>set("platform",e.target.value)} style={iS}>{(()=>{
         // Group the options under their vendor (Meta → FB/FBV/IG · The Trade Desk → TD/TDV/TDA · Madhive →
         // GCTV/PCTV/AECTV …) so it's clear which tactic you're picking. sortPlatforms already orders by vendor
@@ -5893,7 +5895,7 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
                   const isViews = dealBasis(f)==="CPV";
                   const unit = isViews ? "views" : "impr";
                   const unitLong = isViews ? "views" : "impressions";
-                  const boxWrap = {marginTop:8,background:_lm?"#f8fbff":"#081420",border:`1px solid ${_lm?"#dbeafe":"#0a2540"}`,borderRadius:8,padding:"9px 11px"};
+                  const boxWrap = {marginTop:6,background:_lm?"#f8fbff":"#081420",border:`1px solid ${_lm?"#dbeafe":"#0a2540"}`,borderRadius:8,padding:"7px 10px"};
                   const numIn = {background:_lm?"#ffffff":"#0e1a2e",border:`1px solid ${_lm?"#cbd5e1":"#1e293b"}`,borderRadius:5,padding:"5px 8px",color:_lm?"#0f172a":"#d8eaf8",fontSize:12,outline:"none"};
 
                   if (goalMode === "month") {
@@ -5943,8 +5945,8 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
                   const total = segments.reduce((s,seg)=>s+(parseInt((seg.goal||"").toString().replace(/[,\s]/g,""))||0),0);
                   return (
                     <div style={boxWrap}>
-                      <div style={{fontSize:9,color:_lm?"#64748b":"#5a7ba0",marginBottom:7,textTransform:"uppercase",letterSpacing:"0.05em",fontWeight:700}}>Custom flight windows · each spreads across its days into the pacing bars</div>
-                      <div style={{display:"flex",flexDirection:"column",gap:6}}>
+                      <div style={{fontSize:9,color:_lm?"#64748b":"#5a7ba0",marginBottom:5,textTransform:"uppercase",letterSpacing:"0.05em",fontWeight:700}}>Custom flight windows · each spreads across its days into the pacing bars</div>
+                      <div style={{display:"flex",flexDirection:"column",gap:5,maxHeight:168,overflowY:"auto"}}>
                         {segments.map((seg,i) => {
                           const gN = parseInt((seg.goal||"").toString().replace(/[,\s]/g,""))||0;
                           const dd = (seg.start && seg.end && seg.end>=seg.start) ? daysIncl(seg.start,seg.end) : 0;
@@ -5963,7 +5965,7 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
                           );
                         })}
                       </div>
-                      <div style={{marginTop:8,paddingTop:7,borderTop:`1px solid ${_lm?"#dbeafe":"#0a2540"}`,display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:10,gap:8,flexWrap:"wrap"}}>
+                      <div style={{marginTop:6,paddingTop:5,borderTop:`1px solid ${_lm?"#dbeafe":"#0a2540"}`,display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:10,gap:8,flexWrap:"wrap"}}>
                         <button type="button" onClick={()=>update([...segments,{start:"",end:"",goal:""}])} style={{background:_lm?"#eff6ff":"#0a2540",border:`1px solid ${_lm?"#bfdbfe":"#00d9ff40"}`,borderRadius:5,color:_lm?"#1d4ed8":"#00d9ff",fontSize:10,fontWeight:700,padding:"3px 10px",cursor:"pointer"}}>+ Add flight window</button>
                         <span style={{color:_lm?"#1d4ed8":"#00d9ff",fontWeight:700}}>Total: {fmtKs(total)} {unit}</span>
                       </div>
@@ -6154,8 +6156,8 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
                 );
               })()}
               <div style={{marginBottom:12}}>
-                <label style={{display:"block",fontSize:10,color:_lm?"#3B8FFF":"#00d9ff",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>Note 2</label>
-                <input type="text" value={f["note2"]||""} onChange={e=>set("note2",e.target.value)} style={{...iS,borderColor:f["note2"]?(_lm?"#3B8FFF60":"#00d9ff60"):"#334155"}}/>
+                <label style={{display:"block",fontSize:10,color:"#ef4444",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>⚠ Note 2</label>
+                <input type="text" value={f["note2"]||""} onChange={e=>set("note2",e.target.value)} style={{...iS,borderColor:"#ef4444"}}/>
               </div>
               {row("lastChecked","Last Checked","date")}
               {/* Contract Value */}
@@ -11509,7 +11511,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
   // (e.g. "Shining Star Christian Schools - Device Targeting (FBV)" needs the room)
   // Yest widened 84→104: the chip can carry $value + pct + "Nd" (e.g. "$702 156% 2d") and was bleeding
   // into the CTR column; the extra room + the chip trims below keep it inside its own cell.
-  const GRID = "minmax(280px,1.4fr) 72px 240px 80px 124px 84px 84px 104px 90px 68px 76px 76px 76px 62px 60px";
+  const GRID = "minmax(280px,1.4fr) 72px 240px 80px 124px 84px 84px 104px 90px 68px 76px 76px 76px 62px 118px";
 
   function TableRow({c,disp,pacing,monthlyGoal,flightChart}){
     // Breakdown-expanded state is lifted to the parent (expandedRows Set, keyed by campaign id) so it
@@ -12000,23 +12002,28 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
           : <span style={{fontSize:11,color:lmTxtD}}>—</span>}
       </div>
 
-      {/* Edit + Clear + status toggle */}
-      <div style={{display:"flex",flexDirection:"row",gap:4,alignItems:"center"}}>
+      {/* Edit + Clear + status toggle. Edit is a clearly-labeled button (not a bare pencil) and the
+          destructive ✕ (clear metrics) is pushed to the far right with a divider, so Edit is easy to hit
+          and hard to confuse with Clear. */}
+      <div style={{display:"flex",flexDirection:"row",gap:5,alignItems:"center"}}>
         {/* Quick pause/activate without opening the modal */}
         {c.status === "active" && (
           <button onClick={()=>onSetStatus(c.id, "off")} title="Pause campaign (set to off)"
-            style={{background:lightMode?"#fef3c7":"#1a1208",border:`1px solid ${lightMode?"#f59e0b":"#f59e0b60"}`,borderRadius:4,color:lightMode?"#d97706":"#fbbf24",fontSize:11,padding:"2px 5px",cursor:"pointer",lineHeight:1,fontWeight:700}}>⏸</button>
+            style={{background:lightMode?"#fef3c7":"#1a1208",border:`1px solid ${lightMode?"#f59e0b":"#f59e0b60"}`,borderRadius:5,color:lightMode?"#d97706":"#fbbf24",fontSize:11,padding:"4px 6px",cursor:"pointer",lineHeight:1,fontWeight:700}}>⏸</button>
         )}
         {c.status === "off" && (
           <button onClick={()=>onSetStatus(c.id, "active")} title="Activate campaign"
-            style={{background:lightMode?"#d1fae5":"#002e24",border:`1px solid ${lightMode?"#10b981":"#00c89660"}`,borderRadius:4,color:lightMode?"#059669":"#00d48a",fontSize:11,padding:"2px 5px",cursor:"pointer",lineHeight:1,fontWeight:700}}>▶</button>
+            style={{background:lightMode?"#d1fae5":"#002e24",border:`1px solid ${lightMode?"#10b981":"#00c89660"}`,borderRadius:5,color:lightMode?"#059669":"#00d48a",fontSize:11,padding:"4px 6px",cursor:"pointer",lineHeight:1,fontWeight:700}}>▶</button>
         )}
-        <button onClick={()=>onEdit(c)} title="Edit campaign" style={{background:lightMode?"#e2e8f0":"none",border:lightMode?"1px solid #94a3b8":"none",borderRadius:4,color:lightMode?"#334155":"#7a9bbf",fontSize:12,padding:"2px 5px",cursor:"pointer",lineHeight:1}}>✎</button>
+        <button onClick={()=>onEdit(c)} title="Edit campaign — open the full editor"
+          style={{display:"inline-flex",alignItems:"center",gap:4,background:lightMode?"#e0f2fe":"#0a2030",border:`1px solid ${lightMode?"#7dd3fc":"#00d9ff55"}`,borderRadius:5,color:lightMode?"#0369a1":"#7fe3f5",fontSize:11,fontWeight:700,padding:"4px 9px",cursor:"pointer",lineHeight:1,whiteSpace:"nowrap"}}>✎ Edit</button>
+        {/* divider so Clear isn't adjacent to Edit */}
+        <div style={{width:1,alignSelf:"stretch",background:lightMode?"#e2e8f0":"#1e3350",margin:"1px 0"}}/>
         {clearPendingId===c.id
-          ? <button onClick={()=>{ onClearMetrics(c.id); setClearPendingId(null); }} title="Confirm clear"
-              style={{background:lightMode?"#fee2e2":"none",border:lightMode?"1px solid #fca5a5":"none",borderRadius:4,color:"#ef4444",fontSize:13,padding:"2px 5px",cursor:"pointer",fontWeight:700,lineHeight:1}}>✕</button>
+          ? <button onClick={()=>{ onClearMetrics(c.id); setClearPendingId(null); }} title="Confirm clear metrics"
+              style={{background:lightMode?"#fee2e2":"#2a0e0e",border:`1px solid ${lightMode?"#fca5a5":"#ef444466"}`,borderRadius:5,color:"#ef4444",fontSize:12,padding:"4px 6px",cursor:"pointer",fontWeight:700,lineHeight:1}}>✕</button>
           : <button onClick={()=>setClearPendingId(c.id)} title="Clear metrics"
-              style={{background:lightMode?"#f1f5f9":"none",border:lightMode?"1px solid #cbd5e1":"none",borderRadius:4,color:lightMode?"#94a3b8":"#3d5a72",fontSize:13,padding:"2px 5px",cursor:"pointer",lineHeight:1}}>✕</button>}
+              style={{background:"none",border:lightMode?"1px solid #e2e8f0":"1px solid #1e3350",borderRadius:5,color:lightMode?"#94a3b8":"#3d5a72",fontSize:12,padding:"4px 6px",cursor:"pointer",lineHeight:1}}>✕</button>}
       </div>
     </div>
     {/* Performance brief — plain-language 1–2 sentence summary (deterministic, no AI), first thing in the
