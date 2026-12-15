@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/15/2026e";
+const APP_VERSION = "12/15/2026f";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -957,7 +957,7 @@ const STATUS_CFG = {
   "off":           { label:"Off",           color:"#ef4444", bg:"#1f0d0d" },
   "paused":        { label:"Paused",        color:"#f59e0b", bg:"#1c1206" },
   "close-to-goal": { label:"Close to Goal", color:"#2dd4bf", bg:"#0a1f1d" },
-  "":              { label:"Pending",       color:"#94a3b8", bg:"#121823" },
+  "":              { label:"Pending",       color:"#a855f7", bg:"#150b22" },
 };
 // A "stopped" campaign — turned off OR temporarily paused. Both are NOT-delivering states, so they're
 // grouped together (out of the active pacing list, into the Off/Paused section, off for revenue).
