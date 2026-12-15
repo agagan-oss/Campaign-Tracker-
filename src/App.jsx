@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/13/2026a";
+const APP_VERSION = "12/15/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -2945,6 +2945,30 @@ function parseReceiptIO(text){
     for(let k=i+1;k<to;k++){ if(blank(lines[k])) continue; if(stops.test(lines[k])) break; out.push(lines[k]); if(out.length>=4) break; }
     return out.join(" ");
   }
+  // Per-tactic ZIP codes. The label line reads "ZIP codes (35) 96701, 96706, …" and the list wraps across
+  // several following lines (pure digits). Collect every 5-digit token from the label line and the wrapped
+  // lines, stopping at the next field label. Each tactic owns its own ZIP block, so geo can differ by line.
+  function zipsOf(from, to){
+    const stops = /^(Age|Household Income|Gender|Behaviors|Creatives|Audience|Description|Start and End|Gross Impressions|CPM|Budget|Hard Cost|Total|Contact|Sold By|Notes)/i;
+    let i=-1; for(let k=from;k<to;k++){ if(/^ZIP codes/i.test(lines[k])){ i=k; break; } }
+    if(i<0) return "";
+    const zips=[...(lines[i].match(/\b\d{5}\b/g)||[])];   // any zips inline on the label line itself
+    for(let k=i+1;k<to;k++){ if(blank(lines[k])) continue; if(stops.test(lines[k])) break; const m=lines[k].match(/\b\d{5}\b/g); if(!m) break; zips.push(...m); }
+    // De-dupe but preserve order.
+    return [...new Set(zips)].join(", ");
+  }
+  // Creative status for a tactic: the receipt prints "Creatives None added yet" when assets aren't in yet.
+  // Returns true → the campaign's "needs creative" flag should be toggled on (🎨 Missing).
+  function creativePending(from, to){
+    for(let k=from;k<to;k++){
+      if(/^Creatives/i.test(lines[k])){
+        let v=lines[k].replace(/^Creatives/i,"").trim();
+        if(blank(v)){ for(let j=k+1;j<to;j++){ if(!blank(lines[j])){ v=lines[j]; break; } } }
+        return blank(v) || /none\s*added\s*yet|^none$|^tbd$|pending|waiting/i.test(v.trim());
+      }
+    }
+    return false;   // no Creatives line in this tactic → leave the flag untouched
+  }
   // First numeric token only — "$11,697 (25% of budget)" → 11697, NOT 1169725. Trailing parentheticals
   // (percentages, labels) carry their own digits, so grab the leading number and stop.
   const money = s => { const m=String(s||"").match(/-?[\d,]+(?:\.\d+)?/); return m?parseFloat(m[0].replace(/,/g,"")):0; };
@@ -2958,10 +2982,15 @@ function parseReceiptIO(text){
 
   // Campaign-level fields (parsed once from the top of the receipt)
   const header = lines.find(l=>/\|.*\|/.test(l)) || "";
-  const hp = header.split("|").map(s=>s.trim());
+  let hp = header.split("|").map(s=>s.trim());
+  // The newer IO form prefixes the header with the IO number: "IO-100037 | Station | Partner | Program".
+  // Drop a leading IO-number segment so Station/Partner/Program line up with the original 3-part layout.
+  if(hp.length>=4 && /^IO[-\s]?\d+/i.test(hp[0]||"")) hp = hp.slice(1);
   const clientPartner = valAfter("Client / Partner") || (hp[1]||"");
   const station       = valAfter("Station and City") || (hp[0]||"");
-  let program = (hp[2]||"") || valAfter("Advertiser and Program");
+  // Program/advertiser: header's last segment, falling back to the "Advertiser and Program" field (first
+  // part before any ", DBA" alias). This is the campaign name.
+  let program = (hp[2]||"") || (valAfter("Advertiser and Program").split(/\s*,\s*/)[0]||"");
   program = program.replace(/,\s*(Audience Extension|Targeted Display|General Audience CTV|Premium[^,]*CTV)\s*$/i,"").trim();
   const submitted = valAfter("Submission Date");
   // Notes & Instructions is often empty; guard against valAfter walking into the next section header.
@@ -3006,7 +3035,12 @@ function parseReceiptIO(text){
     const d = datesOf(valAfter("Start and End", si, to));
     const platform = platformOf(tac);
     const months = monthsBetween(d.start, d.end);
-    const audience = descAfter(si,to) || valAfter("Audience", si, to);
+    const audienceName = valAfter("Audience", si, to);     // short label, e.g. "Filipino Bakery Enthusiasts"
+    const audienceDesc = descAfter(si, to);                // the wrapped Description paragraph
+    const audience = audienceDesc || audienceName;         // description preferred for the legacy field
+    const zips = zipsOf(si, to);                           // this tactic's ZIP list (may differ per tactic)
+    const geoZips = zips ? (region ? `${region}: ${zips}` : zips) : (region ? region.toLowerCase() : "");
+    const needsCreative = creativePending(si, to);
     const viaTvSci = /tvsci/i.test(tac);
 
     // ── SEM (and any fee-based line): no impressions/CPM — just Ad Spend + a management fee. The GOAL is
@@ -3041,8 +3075,10 @@ function parseReceiptIO(text){
         monthlyFlight: false,
         note1: (adSpend>0 && months>0) ? `$${perMo.toLocaleString()}/Mo` : "",
         note2: "",
-        geoTarget: region ? region.toLowerCase() : "",
+        geoTarget: geoZips,
         targetAudience: audience || "",
+        audienceName: audienceName || "",
+        needsCreative,
         clientWebsite,
         history: semHist.length ? `${stamp} — From IO: ${semHist.join(" · ")}` : "",
       });
@@ -3073,8 +3109,10 @@ function parseReceiptIO(text){
       status: "",
       monthlyFlight: true,
       note1, note2: "",
-      geoTarget: region ? region.toLowerCase() : "",
+      geoTarget: geoZips,
       targetAudience: audience || "",
+      audienceName: audienceName || "",
+      needsCreative,
       clientWebsite,
       history: hist.length ? `${stamp} — From IO: ${hist.join(" · ")}` : "",
     });
@@ -4855,10 +4893,13 @@ function MetricRow({ c, colSpan, onUpdate, dateRange, reminders=[], setReminders
             </div>
           </div>
 
-          {/* ── TARGET AUDIENCE — editable; auto-filled from an IO's "Description of target audience" ── */}
+          {/* ── AUDIENCE — name + description; auto-filled from an IO's "Audience" + "Description" fields ── */}
           <div style={{marginBottom:12}}>
-            <label style={{display:"block",fontSize:9,color:"#e879f9",textTransform:"uppercase",letterSpacing:".07em",fontWeight:700,marginBottom:4}}>🎯 Target Audience</label>
-            <textarea value={c.targetAudience||""} onChange={e=>onUpdate({...c,targetAudience:e.target.value})} placeholder="e.g. Female A45+, health & wellness, pain management…" rows={2}
+            <label style={{display:"block",fontSize:9,color:"#e879f9",textTransform:"uppercase",letterSpacing:".07em",fontWeight:700,marginBottom:4}}>🎯 Audience Name</label>
+            <input value={c.audienceName||""} onChange={e=>onUpdate({...c,audienceName:e.target.value})} placeholder="e.g. Filipino Bakery Enthusiasts"
+              style={{width:"100%",background:_lm?"#f8fafc":"#060d18",border:`1px solid ${c.audienceName?"#e879f960":(_lm?"#e2e8f0":"#1a2744")}`,borderRadius:5,padding:"5px 8px",color:_lm?"#0f172a":"#d8eaf8",fontSize:11,fontFamily:"inherit",boxSizing:"border-box",outline:"none",marginBottom:8}}/>
+            <label style={{display:"block",fontSize:9,color:"#e879f9",textTransform:"uppercase",letterSpacing:".07em",fontWeight:700,marginBottom:4}}>📝 Audience Description</label>
+            <textarea value={c.targetAudience||""} onChange={e=>onUpdate({...c,targetAudience:e.target.value})} placeholder="e.g. Customers seeking authentic handmade Filipino breads…" rows={2}
               style={{width:"100%",background:_lm?"#f8fafc":"#060d18",border:`1px solid ${c.targetAudience?"#e879f960":(_lm?"#e2e8f0":"#1a2744")}`,borderRadius:5,padding:"6px 8px",color:_lm?"#0f172a":"#d8eaf8",fontSize:11,fontFamily:"inherit",boxSizing:"border-box",outline:"none",resize:"vertical",minHeight:38,lineHeight:1.5}}/>
           </div>
 
@@ -6317,13 +6358,18 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
                   style={{...iS,borderColor:f.geoTarget?(_lm?"#60a5fa60":"#00d9ff60"):(_lm?"#e2e8f0":"#334155")}}/>
               </div>
               <div>
-                <label style={{display:"block",fontSize:10,color:"#e879f9",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>🎯 Target Audience</label>
-                <textarea value={f.targetAudience||""} onChange={e=>set("targetAudience",e.target.value)} placeholder="e.g. Female A45+, health & wellness, pain management…" rows={2}
-                  style={{...iS,resize:"vertical",minHeight:38,lineHeight:1.5,borderColor:f.targetAudience?"#e879f960":(_lm?"#e2e8f0":"#334155")}}/>
+                <label style={{display:"block",fontSize:10,color:"#e879f9",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>🎯 Audience Name</label>
+                <input type="text" value={f.audienceName||""} onChange={e=>set("audienceName",e.target.value)} placeholder="e.g. Filipino Bakery Enthusiasts"
+                  style={{...iS,borderColor:f.audienceName?"#e879f960":(_lm?"#e2e8f0":"#334155")}}/>
               </div>
               <div>
                 <label style={{display:"block",fontSize:10,color:"#a855f7",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>🎨 Last Creative Update</label>
                 <DatePicker value={f.lastCreativeUpdate||""} onChange={v=>set("lastCreativeUpdate",v)} placeholder="Pick date…"/>
+              </div>
+              <div>
+                <label style={{display:"block",fontSize:10,color:"#e879f9",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>📝 Audience Description</label>
+                <textarea value={f.targetAudience||""} onChange={e=>set("targetAudience",e.target.value)} placeholder="e.g. Customers seeking authentic handmade Filipino breads…" rows={2}
+                  style={{...iS,resize:"vertical",minHeight:38,lineHeight:1.5,borderColor:f.targetAudience?"#e879f960":(_lm?"#e2e8f0":"#334155")}}/>
               </div>
             </div>
             <div style={{marginBottom:12}}>
