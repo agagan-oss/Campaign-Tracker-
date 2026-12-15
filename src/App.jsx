@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/15/2026c";
+const APP_VERSION = "12/15/2026d";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -5627,7 +5627,7 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
         </div>
 
         {/* ── Scrollable body — two column layout ── */}
-        <div style={{overflowY:"auto",padding:"18px 28px",flex:1}}>
+        <div style={{overflowY:"auto",padding:"12px 24px",flex:1}}>
           {/* Low-confidence banner — this draft came from the whole-document fallback scan (unrecognized
               IO format), so every field is a guess and must be checked against the PDF. */}
           {draftQueueInfo?.lowConfidence && (
@@ -6341,46 +6341,48 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
               )}
             </div>
 
-            {/* Full-width fields below the grid */}
-            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:14,marginBottom:12}}>
-              <div>
+            {/* Full-width fields below the grid — 3 columns so everything fits without scrolling.
+                Client Folder Path sits in the grid (row 2) so it's never below the fold; Audience
+                Description spans all 3 columns to keep room for a sentence. */}
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:"0 14px"}}>
+              <div style={{marginBottom:10}}>
                 <label style={{display:"block",fontSize:10,color:"#34d399",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>🌐 Client Website</label>
                 <input type="url" value={f.clientWebsite||""} onChange={e=>set("clientWebsite",e.target.value)} placeholder="https://fairmontstate.edu"
                   style={{...iS,borderColor:f.clientWebsite?"#34d39960":(_lm?"#e2e8f0":"#334155")}}/>
                 <div style={{fontSize:10,color:_lm?"#94a3b8":"#3d5a72",marginTop:2}}>Used for logo in reports</div>
               </div>
-              <div>
+              <div style={{marginBottom:10}}>
                 <label style={{display:"block",fontSize:10,color:_lm?"#475569":"#7a9bbf",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>📎 Projection Sheet URL</label>
                 <div style={{display:"flex",gap:6}}>
                   <input type="url" value={f.projectionUrl||""} onChange={e=>set("projectionUrl",e.target.value)} placeholder="https://docs.google.com/..." style={{...iS,flex:1}}/>
                   {f.projectionUrl&&f.projectionUrl.trim()&&<a href={f.projectionUrl.trim()} target="_blank" rel="noopener noreferrer" style={{background:_lm?"#f0fdf9":"#002e24",border:`1px solid ${_lm?"#00c896":"#3b82f640"}`,borderRadius:6,padding:"7px 10px",color:_lm?"#059669":"#00e5a0",fontSize:12,fontWeight:600,textDecoration:"none",whiteSpace:"nowrap",display:"flex",alignItems:"center"}}>↗</a>}
                 </div>
               </div>
-              <div>
+              <div style={{marginBottom:10}}>
                 <label style={{display:"block",fontSize:10,color:_lm?"#60a5fa":"#00d9ff",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>🌎 Geo Targeting</label>
                 <input type="text" value={f.geoTarget||""} onChange={e=>set("geoTarget",e.target.value)} placeholder="e.g. Florida statewide"
                   style={{...iS,borderColor:f.geoTarget?(_lm?"#60a5fa60":"#00d9ff60"):(_lm?"#e2e8f0":"#334155")}}/>
               </div>
-              <div>
+              <div style={{marginBottom:10}}>
                 <label style={{display:"block",fontSize:10,color:"#e879f9",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>🎯 Audience Name</label>
                 <input type="text" value={f.audienceName||""} onChange={e=>set("audienceName",e.target.value)} placeholder="e.g. Filipino Bakery Enthusiasts"
                   style={{...iS,borderColor:f.audienceName?"#e879f960":(_lm?"#e2e8f0":"#334155")}}/>
               </div>
-              <div>
+              <div style={{marginBottom:10}}>
                 <label style={{display:"block",fontSize:10,color:"#a855f7",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>🎨 Last Creative Update</label>
                 <DatePicker value={f.lastCreativeUpdate||""} onChange={v=>set("lastCreativeUpdate",v)} placeholder="Pick date…"/>
               </div>
-              <div>
+              <div style={{marginBottom:10}}>
+                <label style={{display:"block",fontSize:10,color:_lm?"#475569":"#7a9bbf",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>📁 Client Folder Path</label>
+                <div style={{display:"flex",gap:6}}>
+                  <input type="text" value={f.folderPath||""} onChange={e=>set("folderPath",e.target.value)} placeholder="\\192.168.3.2\Data\..." style={{...iS,flex:1,minWidth:0,fontFamily:"Consolas,monospace",fontSize:12}}/>
+                  {f.folderPath&&f.folderPath.trim()&&<button onClick={()=>navigator.clipboard.writeText(f.folderPath.trim())} style={{background:_lm?"#f0fdf9":"#002e24",border:`1px solid ${_lm?"#00c896":"#00c89640"}`,borderRadius:6,padding:"7px 10px",color:_lm?"#059669":"#00e5a0",fontSize:12,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap"}}>📋</button>}
+                </div>
+              </div>
+              <div style={{marginBottom:10,gridColumn:"1 / -1"}}>
                 <label style={{display:"block",fontSize:10,color:"#e879f9",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>📝 Audience Description</label>
                 <textarea value={f.targetAudience||""} onChange={e=>set("targetAudience",e.target.value)} placeholder="e.g. Customers seeking authentic handmade Filipino breads…" rows={2}
-                  style={{...iS,resize:"vertical",minHeight:38,lineHeight:1.5,borderColor:f.targetAudience?"#e879f960":(_lm?"#e2e8f0":"#334155")}}/>
-              </div>
-            </div>
-            <div style={{marginBottom:12}}>
-              <label style={{display:"block",fontSize:10,color:_lm?"#475569":"#7a9bbf",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>📁 Client Folder Path</label>
-              <div style={{display:"flex",gap:6}}>
-                <input type="text" value={f.folderPath||""} onChange={e=>set("folderPath",e.target.value)} placeholder="\\192.168.3.2\Data\..." style={{...iS,flex:1,fontFamily:"Consolas,monospace",fontSize:12}}/>
-                {f.folderPath&&f.folderPath.trim()&&<button onClick={()=>navigator.clipboard.writeText(f.folderPath.trim())} style={{background:_lm?"#f0fdf9":"#002e24",border:`1px solid ${_lm?"#00c896":"#00c89640"}`,borderRadius:6,padding:"7px 10px",color:_lm?"#059669":"#00e5a0",fontSize:12,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap"}}>Copy 📋</button>}
+                  style={{...iS,resize:"vertical",minHeight:36,lineHeight:1.5,borderColor:f.targetAudience?"#e879f960":(_lm?"#e2e8f0":"#334155")}}/>
               </div>
             </div>
           </div>
