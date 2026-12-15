@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/15/2026b";
+const APP_VERSION = "12/15/2026c";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -1302,7 +1302,7 @@ const PLATFORM_SNAPSHOT_FIELD = {
   GCTV:"ttdSnapshots", PCTV:"ttdSnapshots", AECTV:"ttdSnapshots",
   DSP:"dspSnapshots",
   SEM:"googleSnapshots", YT:"googleSnapshots",
-  SP:"snapSnapshots",
+  SP:"snapSnapshots", TT:"snapSnapshots",
 };
 // Copy the synced snapshot's mtd metrics into the flat c.* fields (as strings, matching
 // resolveMetrics' convention). Returns the SAME object when nothing changed or there's no snapshot
@@ -13716,7 +13716,7 @@ function ReassignLineModal({ target, campaigns, lightMode, onCancel, onConfirm }
     ttdSnapshots:    ["TD","TDV","TDA","TDBP","CTV","OTT","OTTD","GCTV","PCTV","AECTV"], // TradeDesk CTV (+ Blended Premium TDBP) + Madhive (shares this snapshot slot)
     dspSnapshots:    ["DSP"],
     googleSnapshots: ["SEM","YT"],
-    snapSnapshots:   ["SP"],
+    snapSnapshots:   ["SP","TT"],
   };
   const allowedPlatforms = SOURCE_PLATFORMS[target.snapField] || [];
   const fromCamp = campaigns.find(c => c.id === target.fromCampaignId);
@@ -14005,7 +14005,9 @@ const SNAPSHOT_PLATFORMS = {
   ttdSnapshots:    ["TD","TDV","TDA","CTV","OTT","OTTD","NFLX","HULU","DSNY","AMZN","PCOK","GCTV","PCTV","AECTV"],
   dspSnapshots:    ["DSP"],
   googleSnapshots: ["SEM","YT"],
-  snapSnapshots:   ["SP"],
+  // snapSnapshots is shared by Snapchat (SP) and TikTok (TT) — their campaigns never collide on one id,
+  // so TikTok's ad-level per-creative breakdown rides this slot and surfaces in the same Pacing viewer.
+  snapSnapshots:   ["SP","TT"],
 };
 const CREATIVE_REPORT_PLATFORMS = ["FB","FBV","IG","SP"];
 // One-time cleanup: strip delivery data that provably belongs to a DIFFERENT platform than the campaign's
@@ -17247,6 +17249,11 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     // + spend test would otherwise claim it (and then miss the suffixed click/CTR columns → 0 clicks). A
     // trailing "Total of N results" summary row is dropped on parse. Routes to the TT platform.
     if (cols.includes("campaign name") && (cols.includes("clicks (destination)")||cols.includes("cpc (destination)")||cols.includes("ctr (destination)"))) return "TikTok";
+    // TikTok AD-LEVEL export ("Share a Scan-Campaign Report…") — one row per creative, so it carries
+    // "Ad name" + "Ad group name" (the ad group IS the campaign here) instead of a "Campaign name" column,
+    // alongside the same TikTok "(destination)" metric columns. Rolled up to one campaign + a per-creative
+    // breakdown further down (mirrors the Snapchat ad-level roll-up). Also tested before Google.
+    if (cols.includes("ad name") && cols.includes("ad group name") && (cols.includes("clicks (destination)")||cols.includes("cpc (destination)")||cols.includes("ctr (destination)"))) return "TikTok";
     // Google Ads / YouTube — "campaign" + impressions/clicks + cost, but NOT TradeDesk or Meta columns
     if (cols.includes("campaign") && (cols.includes("impressions")||cols.includes("clicks")) && (cols.includes("cost")||cols.includes("spend")) && !cols.includes("advertiser name") && !cols.includes("amount spent")) return "Google";
     // TVsci spend report (the hourly "Ambio Spend Report" sheet): Ad Account Name + Campaign Name +
@@ -17508,8 +17515,10 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     if (source==="Madhive Pacing") return row["Name"]||row["Advertiser"]||"";
     // TVsci spend sheet — the Campaign Name carries both the client and the tactic ("Shining Star 2026 CTV").
     if (source==="TVsci Spend" || source==="TVsci Daily") return row["Campaign Name"]||"";
-    // TikTok Ads export — "Campaign name" (lowercase n) is the campaign.
-    if (source==="TikTok") return row["Campaign name"]||row["Campaign Name"]||"";
+    // TikTok Ads export — "Campaign name" (lowercase n) is the campaign. The ad-level export has no
+    // "Campaign name" column, so fall back to "Ad group name" (the roll-up stamps "Campaign name" onto its
+    // synthesized rows, so this fallback only matters if a raw ad-level row ever reaches here un-rolled).
+    if (source==="TikTok") return row["Campaign name"]||row["Campaign Name"]||row["Ad group name"]||row["Ad Group Name"]||"";
     // Generic — try common campaign name columns
     return findCol(row, ["campaign name","campaign","name","ad campaign","campaign title"])||"";
   }
@@ -18139,7 +18148,9 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     // TikTok campaign exports end with a "Total of N results" summary row — drop it so it isn't shown as an
     // unmapped campaign in the review list.
     if(source==="TikTok"){
-      rows = rows.filter(r => !/^total of\b/i.test(String(r["Campaign name"]||r["Campaign Name"]||"").trim()));
+      // Campaign-level export puts the total in "Campaign name"; the ad-level export puts "Total of N
+      // results" in "Ad name" — strip whichever carries it so it never shows as an unmapped line.
+      rows = rows.filter(r => !/^total of\b/i.test(String(r["Campaign name"]||r["Campaign Name"]||r["Ad name"]||r["Ad Name"]||"").trim()));
       if(!rows.length){ setFileError("No TikTok campaign rows found (only the summary total row)."); return; }
     }
     // ── Auto-select the platform family this file covers ──────────────────────────────────────────
@@ -18311,6 +18322,57 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
       }));
       const totalAds = Object.values(agg).reduce((s,a)=>s+Object.keys(a.ads).length,0);
       setSavedMsg(`Rolled ${before.toLocaleString()} Snapchat ad row${before!==1?"s":""} (${totalAds} ad${totalAds!==1?"s":""}) → ${rows.length} campaign${rows.length!==1?"s":""} · month-to-date`);
+    }
+
+    // ── TikTok platform export (ad-level): roll up to one row per campaign + build the per-creative
+    //    breakdown, ALL IN ONE check-in — mirrors the Snapchat block above (the user's ask: "full campaign
+    //    details if you add up all the metrics, but give a breakdown on the creatives"). The export is one
+    //    row per AD — columns Ad name / Ad group name / Impressions / Clicks (destination) / Spend / CPM
+    //    (the ad group IS the campaign). We sum impr/clicks/spend per ad group into the canonical TikTok
+    //    columns extractMetrics reads (Campaign name / Impressions / Clicks (destination) / Spend / CPM),
+    //    and attach a __breakdown of the ads — same mechanism as FB ad sets / Snapchat ads — so the Pacing
+    //    dropdown shows the per-creative lines. CTR/CPM are recomputed from the aggregate in buildUpdated.
+    if(source==="TikTok" && rows.length && ("Ad name" in rows[0] || "Ad group name" in rows[0])){
+      const before = rows.length;
+      const numS = v => { const n=parseFloat(String(v==null?"":v).replace(/[$,%\s]/g,"")); return isNaN(n)?0:n; };
+      const agg = {};
+      rows.forEach(r => {
+        const groupNm = String(r["Ad group name"]||r["Ad Group Name"]||"").trim();
+        const adName  = String(r["Ad name"]||r["Ad Name"]||"").trim();
+        const adId    = String(r["Ad ID"]||r["Ad Id"]||r["Ad id"]||"").trim();
+        if(!groupNm && !adName) return;
+        const key = groupNm || "(ungrouped)";
+        const a = agg[key] || (agg[key] = { name: groupNm || adName, impr:0, clicks:0, spend:0, ads:{} });
+        const impr   = Math.round(numS(r["Impressions"]||r["impressions"]));
+        const clicks = Math.round(numS(r["Clicks (destination)"]||r["Clicks"]||r["clicks"]));
+        const spend  = numS(r["Spend"]||r["spend"]);
+        a.impr += impr; a.clicks += clicks; a.spend += spend;
+        // Key the per-ad line by Ad ID so two creatives that share a name (TikTok re-uses the auto-generated
+        // "YYYY-DD-MM HH:MM:SS" name across ads) stay separate; display the ad name (a trailing Ad-ID tail is
+        // added below only when two lines would otherwise read identically).
+        const adKey = adId || adName || `ad${Object.keys(a.ads).length+1}`;
+        const bk = a.ads[adKey] || (a.ads[adKey] = { name: adName || adId || "(ad)", adId, impr:0, clicks:0, spend:0 });
+        bk.impr += impr; bk.clicks += clicks; bk.spend += spend;
+      });
+      rows = Object.values(agg).map(a => {
+        // Disambiguate duplicate display names with a short Ad-ID tail (last 4) so each creative is distinct.
+        const nameCounts = {};
+        Object.values(a.ads).forEach(bk => { nameCounts[bk.name]=(nameCounts[bk.name]||0)+1; });
+        return {
+          "Campaign name": a.name,
+          "Impressions": a.impr,
+          "Clicks (destination)": a.clicks,
+          "Spend": a.spend,
+          "CPM": a.impr>0 ? (a.spend/a.impr*1000) : 0,
+          __breakdown: Object.values(a.ads).map(bk=>({
+            name: nameCounts[bk.name]>1 && bk.adId ? `${bk.name} · …${bk.adId.slice(-4)}` : bk.name,
+            impressions: bk.impr, clicks: bk.clicks, spend: bk.spend,
+            ctr: bk.impr>0 ? (bk.clicks/bk.impr)*100 : 0, videoViews:0, vcr:0,
+          })).sort((x,y)=>y.impressions-x.impressions),
+        };
+      });
+      const totalAds = Object.values(agg).reduce((s,a)=>s+Object.keys(a.ads).length,0);
+      setSavedMsg(`Rolled ${before.toLocaleString()} TikTok ad row${before!==1?"s":""} (${totalAds} creative${totalAds!==1?"s":""}) → ${rows.length} campaign${rows.length!==1?"s":""} · month-to-date`);
     }
 
     // ── TradeDesk export: filter to only _AG rows (this account's campaigns) ──
@@ -18866,6 +18928,9 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                       : fileSource==="Google"        ? "googleSnapshots"
                       : fileSource==="Facebook/Meta" ? "metaSnapshots"
                       : fileSource==="Snapchat"      ? "snapSnapshots"
+                      // TikTok rides the snapSnapshots slot (a TT campaign never collides with a Snap one),
+                      // so its per-creative breakdown surfaces in the Pacing dropdown like Snapchat's.
+                      : fileSource==="TikTok"        ? "snapSnapshots"
                       : fileSource==="DSP-Internal"  ? "dspSnapshots"
                       : fileSource==="DSP"           ? "dspSnapshots"
                       // Madhive → ttdSnapshots so its per-line breakdown shows in the Pacing viewer,
