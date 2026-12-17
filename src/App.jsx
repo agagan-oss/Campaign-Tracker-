@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/15/2026f";
+const APP_VERSION = "12/17/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -29010,12 +29010,15 @@ function AppInner() {
             <table style={{width:"100%",borderCollapse:"collapse",minWidth:920}}>
               <thead>
                 <tr style={{background:lightMode?"#f8fafc":"#070d16"}}>
-                  <th style={{width:36,padding:"0 8px",borderBottom:`1px solid ${lightMode?"#cbd5e1":"#1e293b"}`,textAlign:"center"}}>
-                    <DarkCheckbox
-                      checked={filtered.length>0&&filtered.every(c=>selectedIds.has(c.id))}
-                      indeterminate={filtered.some(c=>selectedIds.has(c.id))&&!filtered.every(c=>selectedIds.has(c.id))}
-                      onChange={e=>{ if(e.target.checked) setSelectedIds(new Set(filtered.map(c=>c.id))); else setSelectedIds(new Set()); }}
-                    />
+                  <th style={{width:46,padding:"0 8px",borderBottom:`1px solid ${lightMode?"#cbd5e1":"#1e293b"}`,textAlign:"center",verticalAlign:"middle"}}>
+                    <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:1}}>
+                      <span title={`${filtered.length} campaign${filtered.length!==1?"s":""} shown — sort by End Date to count a date`} style={{fontSize:10,fontWeight:800,color:lightMode?"#059669":"#00e5a0",lineHeight:1,fontVariantNumeric:"tabular-nums",userSelect:"none"}}>{filtered.length}</span>
+                      <DarkCheckbox
+                        checked={filtered.length>0&&filtered.every(c=>selectedIds.has(c.id))}
+                        indeterminate={filtered.some(c=>selectedIds.has(c.id))&&!filtered.every(c=>selectedIds.has(c.id))}
+                        onChange={e=>{ if(e.target.checked) setSelectedIds(new Set(filtered.map(c=>c.id))); else setSelectedIds(new Set()); }}
+                      />
+                    </div>
                   </th>
                   <th style={{width:28,borderBottom:`1px solid ${lightMode?"#cbd5e1":"#1e293b"}`}}/>
                   <th style={{width:36,borderBottom:`1px solid ${lightMode?"#cbd5e1":"#1e293b"}`}}/>
@@ -29219,7 +29222,10 @@ function AppInner() {
                         style={{background:selectedIds.has(c.id)?(lightMode?"#dcfce7":"#002418"):dragOverId===c.id?(lightMode?"#e0f2fe":"#0a1c30"):rowBg,opacity:dragId===c.id?0.4:1,transition:"opacity .15s,background .1s"}}
                       >
                         <td style={{padding:"0 8px",borderBottom:`1px solid ${lightMode?"#e2e8f0":"#060c18"}`,textAlign:"center",verticalAlign:"middle"}} onMouseDown={e=>e.stopPropagation()}>
-                          <DarkCheckbox checked={selectedIds.has(c.id)} onChange={e=>setSelectedIds(prev=>{ const n=new Set(prev); e.target.checked?n.add(c.id):n.delete(c.id); return n; })}/>
+                          <div style={{display:"flex",alignItems:"center",gap:5}}>
+                            <span style={{fontSize:9,fontWeight:600,color:lightMode?"#cbd5e1":"#3d5a72",minWidth:16,textAlign:"right",userSelect:"none",fontVariantNumeric:"tabular-nums"}}>{i+1}</span>
+                            <DarkCheckbox checked={selectedIds.has(c.id)} onChange={e=>setSelectedIds(prev=>{ const n=new Set(prev); e.target.checked?n.add(c.id):n.delete(c.id); return n; })}/>
+                          </div>
                         </td>
                         <td style={{padding:"0 0 0 6px",borderBottom:`1px solid ${lightMode?"#e2e8f0":"#060c18"}`,textAlign:"center",verticalAlign:"middle",width:28,cursor:"grab"}}>
                           <span style={{color:lightMode?"#cbd5e1":"#1e3048",fontSize:12,userSelect:"none",display:"block",lineHeight:1}}>⠿</span>
