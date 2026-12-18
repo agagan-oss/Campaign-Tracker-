@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/17/2026a";
+const APP_VERSION = "12/18/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -2916,9 +2916,15 @@ function parseIOPdf(text, uris = []) {
 // contractValue = Hard Cost Budget; e.g. GCTV $14, TD $3.50). Header line is "Station | Client/Partner |
 // Program". pdf.js lays each cell on its own line (label, blank, value), so a value is the next non-blank
 // line after its label. Each line item becomes its own review draft (same queue as Drop IO).
-function parseReceiptIO(text){
+function parseReceiptIO(text, fileName){
   const raw = String(text||"");
-  const isReceipt = /Hard\s*Cost\s*CPM/i.test(raw) && /Hard\s*Cost\s*Budget/i.test(raw);
+  // This form is now the standard way IOs arrive, so detection leads with the banner it prints on EVERY
+  // page ("…This receipt shows hard cost, so please do not send it to the client") — an unmistakable
+  // signature that can't be confused with a proposal or a legacy IO. The field test stays as a fallback
+  // for older receipts. A per-VIEW receipt (YouTube TrueView) prints "Hard Cost Per View" and never
+  // "Hard Cost CPM", so keying on CPM alone made those invisible — accept any hard-cost RATE label.
+  const isReceipt = /receipt\s+shows\s+hard\s+cost/i.test(raw)
+    || (/Hard\s*Cost\s*(?:CPM|Per\s*View|CPV)/i.test(raw) && /Hard\s*Cost\s*(?:Budget|Total)/i.test(raw));
   if(!isReceipt) return { isReceipt:false, drafts:[] };
   const lines = raw.split("\n").map(l=>l.replace(/ /g," ").trim());
   const blank = s => !s || /^[\s–—-]*$/.test(s);                 // empty, or a lone dash placeholder
@@ -2992,13 +2998,35 @@ function parseReceiptIO(text){
   // part before any ", DBA" alias). This is the campaign name.
   let program = (hp[2]||"") || (valAfter("Advertiser and Program").split(/\s*,\s*/)[0]||"");
   program = program.replace(/,\s*(Audience Extension|Targeted Display|General Audience CTV|Premium[^,]*CTV)\s*$/i,"").trim();
-  // IO number — "IO-100037" in the header/footer → goes into each draft's IO # box.
-  const ioNum = (raw.match(/\bIO[-\s]?#?\s*(\d{4,})/i) || [])[1] || "";
+  // IO number → each draft's 🧾 IO # box. Three sources, most authoritative first: the header line
+  // ("IO-100057 | KITV | …"), then anywhere in the body/footer (the footer repeats it on every page),
+  // then the FILE NAME ("IO-100057-Kountry-Style-Kitchen-Receipt-….pdf") — so a receipt whose text layer
+  // drops the number still lands one. Every IO arrives in this form now, so this must not miss.
+  const _ioRe = /\bIO[-\s_]?#?\s*(\d{4,})/i;
+  const ioNum = ((header.match(_ioRe) || [])[1])
+    || ((raw.match(_ioRe) || [])[1])
+    || ((String(fileName||"").match(_ioRe) || [])[1])
+    || "";
   const submitted = valAfter("Submission Date");
+  // "Campaign Status" is either "New IO" or "Changed MM/DD/YYYY". A CHANGED receipt is a revision of a buy
+  // that's probably already in the tracker, so saving its drafts blind would duplicate live lines. Carry the
+  // date through on each draft; the review modal warns on it.
+  const campStatus = valAfter("Campaign Status");
+  const revisedOn = /chang|revis|updat/i.test(campStatus) ? ((campStatus.match(/\d{1,2}\/\d{1,2}\/\d{2,4}/)||[])[0] || "yes") : "";
   // Notes & Instructions is often empty; guard against valAfter walking into the next section header.
   let notes = valAfter("Notes and Instructions");
   if(/^(Contact|Sold By|Email|Total|Hard Cost|Product Description)\b/i.test(notes)) notes = "";
   let clientWebsite = valAfter("Client Website"); if(blank(clientWebsite)||!/^https?:|\w\.\w/i.test(clientWebsite)) clientWebsite="";
+  // Who sold the buy — the person to chase when creative or assets are missing. The field is often a dash
+  // placeholder, in which case valAfter walks into the page footer, so only accept something name-shaped.
+  let soldBy = valAfter("Sold By");
+  if(blank(soldBy) || soldBy.length>40 || /\d|@|^(Email|Total|Hard\s*Cost|Printed|Internal|IO\b)/i.test(soldBy)) soldBy="";
+  // The receipt's own "Hard Cost Total" is ground truth for what this IO costs us. We add up the hard cost
+  // of every line we handle (booked drafts + skipped station lines) and compare at the end: if they don't
+  // agree, a line item failed to parse — the one failure mode that is otherwise invisible, since you'd
+  // simply be missing a campaign you never saw in the queue.
+  const hcTotal = money(valAfter("Hard Cost Total"));
+  let hcSeen = 0, skippedCount = 0;
   const zipLine = lines.find(l=>/^\d{5}(,|\s|$)/.test(l)) || "";
   const region = /^96[78]/.test(zipLine.replace(/\D/g,"").slice(0,4)) ? "Hawaii" : "";
   const mediaPartner = [clientPartner, station, region].filter(Boolean).join(" - ");
@@ -3012,6 +3040,13 @@ function parseReceiptIO(text){
     const s=(tac||"").toLowerCase();
     if(/\bsem\b|paid search|search engine marketing/.test(s)) return "SEM";
     if(/instream|in-?stream|pre-?roll/.test(s)) return "TDV";                 // Trade Desk video
+    // Social tactics. Video before static so "Meta Video" lands on FBV (the video platform), not FB.
+    if(/(meta|facebook|\bfb\b)[^a-z]*video|video[^a-z]*(meta|facebook|\bfb\b)/.test(s)) return "FBV";
+    if(/instagram/.test(s)) return "IG";
+    if(/\bmeta\b|facebook|\bfb\b/.test(s)) return "FB";
+    if(/tik\s?tok/.test(s)) return "TT";
+    if(/snapchat|\bsnap\b/.test(s)) return "SP";
+    if(/linkedin/.test(s)) return "LI";
     if(/netflix/.test(s)) return "NFLX";
     if(/amazon\s+ron/.test(s)) return "AMZNR";
     if(/amazon/.test(s)) return "AMZN";                                       // Amazon Prime Video
@@ -3034,6 +3069,19 @@ function parseReceiptIO(text){
   seIdx.forEach((si,n)=>{
     const to = (n+1<seIdx.length) ? seIdx[n+1] : lines.length;
     let tac=""; for(let k=si-1;k>=0;k--){ if(!blank(lines[k])){ tac=lines[k]; break; } }
+    // ── Station-owned streaming ("KITV Streaming", "KWWL Streaming"): the station runs this on its OWN
+    // inventory internally — it is never a Recrue campaign line, so it gets no draft at all (the user).
+    // Its block is the one carrying a "Station Inventory" field, so either signal is enough to skip it.
+    const stationRe = station ? new RegExp("^"+station.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+"\\s+Streaming\\b","i") : null;
+    if((stationRe && stationRe.test(tac))
+       || /^[A-Z]{3,5}\d{0,2}\s+Streaming$/.test(tac)
+       || lines.slice(si, to).some(l=>/^Station Inventory/i.test(l))){
+      // Still count its hard cost — it's part of the receipt's total, so the reconciliation below has to
+      // know about it or every station-streaming receipt would look like it lost a line.
+      hcSeen += money(valAfter("Hard Cost Budget", si, to));
+      skippedCount++;
+      return;
+    }
     const d = datesOf(valAfter("Start and End", si, to));
     const platform = platformOf(tac);
     const months = monthsBetween(d.start, d.end);
@@ -3062,7 +3110,9 @@ function parseReceiptIO(text){
       if(mgmtFee) semHist.push(`Mgmt fee $${mgmtFee.toLocaleString()}${feePct?` (${feePct})`:""}`);
       if(total)   semHist.push(`Contract total $${total.toLocaleString()}`);
       if(hcBudget) semHist.push(`Hard cost $${hcBudget.toLocaleString()}`);
+      if(soldBy)  semHist.push(`Sold by ${soldBy}`);
       if(notes)   semHist.push(notes);
+      hcSeen += hcBudget>0 ? hcBudget : total;
       drafts.push({
         mediaPartner,
         campaignName: program,
@@ -3083,7 +3133,47 @@ function parseReceiptIO(text){
         needsCreative,
         ioNumber: ioNum,
         clientWebsite,
+        ...(revisedOn ? { _revisedIO: revisedOn } : {}),
         history: semHist.length ? `${stamp} — From IO: ${semHist.join(" · ")}` : "",
+      });
+      return;
+    }
+
+    // ── CPV line (YouTube TrueView, or any per-VIEW buy): the receipt prints "Estimated Views" and
+    // "Hard Cost Per View" in place of impressions + CPM. Book the hard cost per view; goal = views,
+    // dealType = CPV (so pacing judges views, not impressions), contractValue = views × hard CPV.
+    const views = int(valAfter("Estimated Views", si, to)) || int(valAfter("Gross Views", si, to));
+    if(views > 0 && !int(valAfter("Gross Impressions", si, to))){
+      const hcCpv = money(valAfter("Hard Cost Per View", si, to)) || money(valAfter("Hard Cost CPV", si, to));
+      const hcB   = money(valAfter("Hard Cost Budget", si, to));
+      const perMoV = months>0 ? Math.round(views/months) : views;
+      const cvV = hcB>0 ? hcB : (hcCpv>0 ? views*hcCpv : 0);
+      const histV=[];
+      histV.push(`${perMoV.toLocaleString()} views/mo`);
+      if(soldBy) histV.push(`Sold by ${soldBy}`);
+      if(notes) histV.push(notes);
+      hcSeen += cvV;
+      drafts.push({
+        mediaPartner,
+        campaignName: program,
+        platform: platform || "YT",
+        dealType: "CPV",
+        goal: String(views),
+        contractRate: hcCpv>0?String(hcCpv):"",
+        contractValue: cvV>0?cvV.toFixed(2):"",
+        startDate: d.start, endDate: d.end,
+        status: "",
+        monthlyFlight: true,
+        note1: `${kFmt(perMoV)} Views/Mo`,
+        note2: "",
+        geoTarget: geoZips,
+        targetAudience: audience || "",
+        audienceName: audienceName || "",
+        needsCreative,
+        ioNumber: ioNum,
+        clientWebsite,
+        ...(revisedOn ? { _revisedIO: revisedOn } : {}),
+        history: `${stamp} — From IO: ${histV.join(" · ")}`,
       });
       return;
     }
@@ -3091,14 +3181,19 @@ function parseReceiptIO(text){
     // ── CPM line (CTV / streaming / video / display): book the HARD COST (rate = Hard Cost CPM,
     // contractValue = Hard Cost Budget). goal = gross impressions; note1 = monthly pacing.
     const goal = int(valAfter("Gross Impressions", si, to));
-    const hcCpm = money(valAfter("Hard Cost CPM", si, to));
+    let   hcCpm = money(valAfter("Hard Cost CPM", si, to));
     const hcBudget = money(valAfter("Hard Cost Budget", si, to));
+    // If a line ever omits the hard-cost RATE but gives the hard-cost budget, derive it rather than
+    // leaving the rate blank — a blank rate means revenue can't calculate on that campaign at all.
+    if(hcCpm<=0 && hcBudget>0 && goal>0) hcCpm = +(hcBudget/goal*1000).toFixed(2);
     const perMo = months>0 ? Math.round(goal/months) : goal;
     const note1 = goal>0 ? `${kFmt(perMo)}/Mo` : "";
     const cv = hcBudget>0 ? hcBudget : (goal&&hcCpm?goal*hcCpm/1000:0);
+    hcSeen += cv;
     const hist=[];
     if(goal>0) hist.push(`${perMo.toLocaleString()} imp/mo`);
     if(viaTvSci) hist.push("CTV via tvSci (not CTVBuyer)");
+    if(soldBy) hist.push(`Sold by ${soldBy}`);
     if(notes) hist.push(notes);
     drafts.push({
       mediaPartner,
@@ -3118,10 +3213,19 @@ function parseReceiptIO(text){
       needsCreative,
       ioNumber: ioNum,
       clientWebsite,
+      ...(revisedOn ? { _revisedIO: revisedOn } : {}),
       history: hist.length ? `${stamp} — From IO: ${hist.join(" · ")}` : "",
     });
   });
-  return { isReceipt:true, drafts, partner: clientPartner, advertiser: program, submitted, reference: ioNum, station };
+  // ── Did we read the whole receipt? Compare what we booked against the receipt's own Hard Cost Total.
+  // Off by more than a dollar (rounding) means a line item didn't parse, so the queue is short a campaign.
+  // The review modal surfaces this on every draft — it's the only way that failure is ever visible.
+  const _m2 = n => n.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+  if(hcTotal>0 && Math.abs(hcTotal - hcSeen) > 1){
+    const note = `This IO's Hard Cost Total is $${_m2(hcTotal)}, but the ${drafts.length} line${drafts.length!==1?"s":""} read${skippedCount?` (plus ${skippedCount} station line${skippedCount!==1?"s":""})`:""} add up to $${_m2(hcSeen)} — a line item may not have parsed. Check the PDF against this queue before saving.`;
+    drafts.forEach(d=>{ d._ioReconcile = note; });
+  }
+  return { isReceipt:true, drafts, partner: clientPartner, advertiser: program, submitted, reference: ioNum, station, soldBy, hardCostTotal: hcTotal, skipped: skippedCount };
 }
 
 // Build draft campaign objects from parsed IO data.
@@ -5666,6 +5770,11 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
             const sibDupes = (draftQueueInfo.siblingNames || []).filter(s => s === sibKey).length;
             if (nm && sibDupes > 1) w.push(`Another draft in this IO has the same name AND platform (${plat}) — that's a true duplicate; rename one so they don't collide.`);
             if (nm && campaigns.some(c => (c.campaignName || "").trim().toLowerCase() === nm && c.platform === plat)) w.push(`An existing campaign already uses this exact name + platform — saving would create a duplicate.`);
+            // A "Changed" receipt is a REVISION of a buy already placed, not a new one. Say so plainly, so a
+            // revised flight/budget gets edited onto the live line instead of saved as a second copy.
+            if (f._revisedIO) w.push(`This receipt is a REVISED IO${/^\d/.test(f._revisedIO) ? ` (changed ${f._revisedIO})` : ""} — if this line is already in the tracker, edit that one instead of saving a new campaign.`);
+            // The booked lines didn't add up to the receipt's own hard-cost total — a tactic went missing.
+            if (f._ioReconcile) w.push(f._ioReconcile);
             if (!w.length) return null;
             return (
               <div style={{marginBottom:16,padding:"11px 15px",background:_lm?"#fffbeb":"#1a1200",border:`1px solid ${_lm?"#f59e0b":"#f59e0b66"}`,borderRadius:9,fontSize:12.5,color:_lm?"#b45309":"#fcd34d",lineHeight:1.55}}>
@@ -25946,7 +26055,25 @@ function AppInner() {
     setPdfProcessing(true);
     try {
       const { text, uris } = await extractPdfText(file);
-      // Proposal first — a Spinnaker Media Planner (products × monthly columns) lays out a whole monthly
+      // Receipt FIRST — this ctvbuyer form is now how IOs arrive, and it announces itself unambiguously
+      // ("This receipt shows hard cost…"), so nothing else should get a chance to mis-claim it. Each line
+      // item (Premium Audience CTV → PCTV, Meta Video → FBV, Targeted Display → TD, YouTube TrueView →
+      // YT/CPV …) becomes its own review draft; station-owned streaming lines are skipped. The file name
+      // is passed so the IO # can still be recovered if the text layer drops it.
+      const receipt = parseReceiptIO(text, file.name);
+      if (receipt.isReceipt && receipt.drafts.length) {
+        setPdfDrafts(prev => {
+          const base = Array.isArray(prev) ? prev : [];
+          const merged = [...base, ...receipt.drafts];
+          setPdfMeta({ reference: receipt.reference||"", partner: receipt.partner||"", advertiser: receipt.advertiser||"", submitted: receipt.submitted||"", fileName: file.name, _initialCount: merged.length, lowConfidence:false });
+          setPdfDraftIdx(base.length);
+          return merged;
+        });
+        if (!silent) setPdfQueueOpen(true);
+        setPdfProcessing(false);
+        return;
+      }
+      // Proposal — a Spinnaker Media Planner (products × monthly columns) lays out a whole monthly
       // flight. Auto-detected so EITHER drop box works; its per-item CPM drafts (client marked-up CPM +
       // a By-month goal schedule) go straight into the same review queue below.
       const proposal = parseZeusProposal(text);
@@ -25955,21 +26082,6 @@ function AppInner() {
           const base = Array.isArray(prev) ? prev : [];
           const merged = [...base, ...proposal.drafts];
           setPdfMeta({ reference:"", partner: proposal.partner || "", advertiser: proposal.client, submitted: proposal.submitted, fileName: file.name, _initialCount: merged.length, lowConfidence:false, isProposal:true });
-          setPdfDraftIdx(base.length);
-          return merged;
-        });
-        if (!silent) setPdfQueueOpen(true);
-        setPdfProcessing(false);
-        return;
-      }
-      // CTV "receipt" IO (newer ctvbuyer format) — auto-detected (hard-cost columns). Each line item
-      // (General Audience CTV → GCTV, Targeted Display → TD, …) becomes its own review draft.
-      const receipt = parseReceiptIO(text);
-      if (receipt.isReceipt && receipt.drafts.length) {
-        setPdfDrafts(prev => {
-          const base = Array.isArray(prev) ? prev : [];
-          const merged = [...base, ...receipt.drafts];
-          setPdfMeta({ reference: receipt.reference||"", partner: receipt.partner||"", advertiser: receipt.advertiser||"", submitted: receipt.submitted||"", fileName: file.name, _initialCount: merged.length, lowConfidence:false });
           setPdfDraftIdx(base.length);
           return merged;
         });
