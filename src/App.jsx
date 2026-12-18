@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/18/2026d";
+const APP_VERSION = "12/18/2026e";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -1385,8 +1385,8 @@ function reconcileMetricFields(list) {
 // for that span and is divided across them (so "40K Feb/March" = 20K each, matching the legacy
 // rule), while a single bare month ("95K March") is just that month's amount.
 function parseGoalSchedule(note1) {
-  const byMonth = {}, byYm = {}; let hasSchedule = false;
-  if (!note1) return { byMonth, byYm, hasSchedule };
+  const byMonth = {}, byYm = {}, order = []; let hasSchedule = false;
+  if (!note1) return { byMonth, byYm, hasSchedule, order };
   const s = String(note1).replace(/\([^)]*\)/g, " ").replace(/\$/g, " "); // drop "(15-20% Oregon)", "$"
   const MIDX = { jan:0, feb:1, mar:2, apr:3, may:4, jun:5, jul:6, aug:7, sep:8, oct:9, nov:10, dec:11 };
   const parseAmt = str => { const m = str.replace(/,/g,"").match(/([\d.]+)\s*([kmKM])?/); if(!m) return null; let n=parseFloat(m[1]); const u=(m[2]||"").toLowerCase(); if(u==="k")n*=1000; if(u==="m")n*=1e6; return isNaN(n)?null:Math.round(n); };
@@ -1420,9 +1420,41 @@ function parseGoalSchedule(note1) {
     months.forEach(h => {
       byMonth[h.idx] = each; hasSchedule = true;
       if (h.yr != null) byYm[`${h.yr}-${String(h.idx+1).padStart(2,"0")}`] = each;
+      // Remember the months IN THE ORDER THEY WERE WRITTEN — the note is written in flight order, so
+      // this is the only way to tell a gap INSIDE the schedule from a month the schedule never reached.
+      if (!order.some(o => o.idx === h.idx && o.yr === h.yr)) order.push({ idx: h.idx, yr: h.yr });
     });
   });
-  return { byMonth, byYm, hasSchedule };
+  return { byMonth, byYm, hasSchedule, order };
+}
+
+// Is `target` a month the schedule deliberately SKIPS (a hole with scheduled months on both sides),
+// or simply one the schedule never reached (before its first month or after its last)?
+//
+// This distinction is the difference between "the campaign is dark in February" and "whoever filled in
+// the schedule only listed the full months". A seasonal flight writes "…Mar27 34482 Nov27" and really is
+// dark Apr–Oct; a 12/15–4/15 flight written as "393 Jan 355 Feb 393 Mar" is still running in December,
+// its schedule just starts at the first WHOLE month. Only the first case may resolve to zero — the
+// second has to fall back to the prorated flight total, or a live campaign shows no goal at all.
+function scheduleGapIsInterior(sched, idx, ym) {
+  const ord = (sched && sched.order) || [];
+  if (ord.length < 2) return false;                 // nothing for the month to be "between"
+  const yrTagged = ord[0].yr != null;
+  if (yrTagged) {
+    if (!ym) return false;
+    const key = o => `${o.yr}-${String(o.idx+1).padStart(2,"0")}`;
+    return ym > key(ord[0]) && ym < key(ord[ord.length-1]);
+  }
+  // Untagged ("882 Jul … 882 Jan 1K Mar …"): walk the calendar from the first named month to the last,
+  // wrapping at December, and see whether the target falls inside that span without being named.
+  const named = new Set(ord.map(o => o.idx));
+  const first = ord[0].idx, last = ord[ord.length - 1].idx;
+  for (let m = first, guard = 0; guard < 24; guard++) {
+    if (m === last && guard > 0) break;
+    if (guard > 0 && m === idx) return !named.has(idx);
+    m = (m + 1) % 12;
+  }
+  return false;
 }
 
 // Parse monthly goal from note1: "125K/Mo", "100K Monthly", "72K/Mo", "41K/Mo (15-20% Oregon)"
@@ -1442,13 +1474,12 @@ function parseMonthlyGoal(note1, targetMonthIdx) {
     const sched = parseGoalSchedule(note1);
     if (sched.hasSchedule) {
       if (_ym && sched.byYm[_ym] != null) return sched.byYm[_ym];
-      // A year-tagged schedule is COMPLETE: every month it means to run is named with its year, so a
-      // month that isn't there is a month the campaign is off — 0, not a share of the total.
       const yearTagged = Object.keys(sched.byYm).length > 0;
-      if (_ym && yearTagged) return 0;
-      if (sched.byMonth[_idx] != null) return sched.byMonth[_idx];
-      // Untagged multi-phase schedule ("64K Nov 64K Dec …"): a month it doesn't name is also off.
-      return 0;
+      if (!(_ym && yearTagged) && sched.byMonth[_idx] != null) return sched.byMonth[_idx];
+      // Not named. A HOLE in the middle of the schedule means the campaign is dark that month → 0.
+      // A month past either end means the schedule simply doesn't reach it (typically the partial first
+      // or last month of a flight) → null, so the caller falls back to the prorated flight total.
+      return scheduleGapIsInterior(sched, _idx, _ym) ? 0 : null;
     }
   }
   // Strip leading $ so SEM goals like "$900/Mo" and "$2,925/Mo" parse correctly
