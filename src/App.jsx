@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/18/2026a";
+const APP_VERSION = "12/18/2026b";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -3142,10 +3142,20 @@ function parseReceiptIO(text, fileName){
     // ── CPV line (YouTube TrueView, or any per-VIEW buy): the receipt prints "Estimated Views" and
     // "Hard Cost Per View" in place of impressions + CPM. Book the hard cost per view; goal = views,
     // dealType = CPV (so pacing judges views, not impressions), contractValue = views × hard CPV.
-    const views = int(valAfter("Estimated Views", si, to)) || int(valAfter("Gross Views", si, to));
-    if(views > 0 && !int(valAfter("Gross Impressions", si, to))){
-      const hcCpv = money(valAfter("Hard Cost Per View", si, to)) || money(valAfter("Hard Cost CPV", si, to));
+    // YouTube ALWAYS bills per view, never CPM (the user) — so a YT line routes here even if the receipt
+    // happens to label its units "Gross Impressions", which would otherwise book it as a CPM buy. Every
+    // other tactic (Meta Video included) stays CPM unless it actually quotes views instead of impressions.
+    const _estViews  = int(valAfter("Estimated Views", si, to)) || int(valAfter("Gross Views", si, to));
+    const _grossImpr = int(valAfter("Gross Impressions", si, to));
+    const views = _estViews || (platform === "YT" ? _grossImpr : 0);
+    if(views > 0 && (!_grossImpr || platform === "YT")){
+      let hcCpv = money(valAfter("Hard Cost Per View", si, to)) || money(valAfter("Hard Cost CPV", si, to));
       const hcB   = money(valAfter("Hard Cost Budget", si, to));
+      // A YT line quoted as a CPM has no per-view rate. Derive it from the hard-cost budget when there is
+      // one (exact); otherwise fall back to the $0.10/view default — the same rule the legacy IO parser
+      // already applies to YouTube. A "Hard Cost CPM" over $1 is a CPM, not a CPV, so it's never reused.
+      if(hcCpv <= 0 && hcB > 0 && views > 0) hcCpv = +(hcB/views).toFixed(4);
+      if(hcCpv <= 0 && platform === "YT"){ const m = money(valAfter("Hard Cost CPM", si, to)); hcCpv = (m > 0 && m <= 1) ? m : 0.10; }
       const perMoV = months>0 ? Math.round(views/months) : views;
       const cvV = hcB>0 ? hcB : (hcCpv>0 ? views*hcCpv : 0);
       const histV=[];
