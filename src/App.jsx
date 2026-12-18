@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/18/2026b";
+const APP_VERSION = "12/18/2026c";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -2987,16 +2987,27 @@ function parseReceiptIO(text, fileName){
   const monthsBetween = (a,b) => { if(!a||!b) return 1; const [ay,am]=a.split("-").map(Number),[by,bm]=b.split("-").map(Number); return Math.max(1,(by-ay)*12+(bm-am)+1); };
 
   // Campaign-level fields (parsed once from the top of the receipt)
+  // The header line has changed shape at least three times now — "KWWL | Partner | Program",
+  // "IO-100037 | KITV | Partner | Program", and "Kountry Style Kitchen for KITV | Partner | IO-100057" —
+  // so NOTHING below depends on segment order any more. The printed fields are the source of truth and
+  // the header is only a fallback; a bare IO-number segment is never a name, whichever slot it lands in.
   const header = lines.find(l=>/\|.*\|/.test(l)) || "";
-  let hp = header.split("|").map(s=>s.trim());
-  // The newer IO form prefixes the header with the IO number: "IO-100037 | Station | Partner | Program".
-  // Drop a leading IO-number segment so Station/Partner/Program line up with the original 3-part layout.
-  if(hp.length>=4 && /^IO[-\s]?\d+/i.test(hp[0]||"")) hp = hp.slice(1);
+  const _isIoSeg = s => /^IO[-\s_]?#?\s*\d{3,}$/i.test(String(s||"").trim());
+  const _deStation = s => String(s||"").replace(/\s+for\s+[A-Za-z0-9.\-]{2,10}\s*$/i,"").trim();
+  const hp = header.split("|").map(s=>s.trim()).filter(s=>s && !_isIoSeg(s));
   const clientPartner = valAfter("Client / Partner") || (hp[1]||"");
-  const station       = valAfter("Station and City") || (hp[0]||"");
-  // Program/advertiser: header's last segment, falling back to the "Advertiser and Program" field (first
-  // part before any ", DBA" alias). This is the campaign name.
-  let program = (hp[2]||"") || (valAfter("Advertiser and Program").split(/\s*,\s*/)[0]||"");
+  const station       = valAfter("Station and City") || _deStation(hp[0]||"");
+  // Program/advertiser → the campaign name. The printed "Advertiser and Program" field comes FIRST: it's
+  // on every receipt and can't shift position (first part, before any ", DBA" alias). Only if it's missing
+  // do we fall back to the header, picking whichever segment isn't the station or the partner and trimming
+  // a trailing " for KITV" station suffix.
+  let program = (valAfter("Advertiser and Program").split(/\s*,\s*/)[0]||"").trim();
+  if(!program){
+    const _norm = s => String(s||"").toLowerCase().replace(/[^a-z0-9]/g,"");
+    const skip  = [_norm(station), _norm(clientPartner)].filter(Boolean);
+    const cand  = hp.find(s=>{ const n=_norm(_deStation(s)); return n && !skip.includes(n); });
+    program = _deStation(cand || hp[2] || "");
+  }
   program = program.replace(/,\s*(Audience Extension|Targeted Display|General Audience CTV|Premium[^,]*CTV)\s*$/i,"").trim();
   // IO number → each draft's 🧾 IO # box. Three sources, most authoritative first: the header line
   // ("IO-100057 | KITV | …"), then anywhere in the body/footer (the footer repeats it on every page),
