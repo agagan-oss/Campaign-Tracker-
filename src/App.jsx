@@ -75,7 +75,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/18/2026e";
+const APP_VERSION = "12/20/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -12009,8 +12009,12 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
                 : "Weekly impressions vs. clicks trend — click to expand"}
               style={{background:"none",border:"none",padding:0,cursor:"pointer",color:lightMode?"#3b82f6":"#7ec8ff",fontSize:10,fontWeight:700,flexShrink:0,display:"inline-block",transform:rowBreakdownOpen?"rotate(90deg)":"rotate(0deg)",transition:"transform .15s"}}>▸</button>
           )}
+          {/* Hover ALWAYS leads with the full campaign name. The column truncates, and this title used
+              to carry only the click hint — so the one hover that could tell you WHICH campaign a cut-off
+              row was told you nothing. The hint now follows the name, and the name shows even on a row
+              that can't expand. (Same fix as Ambio.) */}
           <span onClick={canExpand?()=>setRowBreakdownOpen(v=>!v):undefined}
-            title={canExpand?"Click to open the daily/weekly chart":undefined}
+            title={c.campaignName.trim()+(canExpand?" — click to open the daily/weekly chart":"")}
             style={{whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",cursor:canExpand?"pointer":"default"}}>{c.campaignName.trim()}</span>
           {rowBreakdown&&<span style={{fontSize:9,color:lightMode?"#3b82f6":"#7ec8ff",background:lightMode?"#dbeafe":"#0a2540",borderRadius:3,padding:"0 4px",fontWeight:700,flexShrink:0}}>{rowBreakdown.length}</span>}
         </div>
@@ -12088,10 +12092,24 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
       </div>
 
       {/* Primary delivery metric — Views (YT), Spend (SEM), or Impressions */}
-      <div title={metricKind==="views" ? "Views delivered this period (MTD)" : metricKind==="spend" ? "Spend delivered this period (MTD)" : "Impressions delivered this period (MTD)"}>
+      {/* The cell is abbreviated ("$12.7k"), which hides up to ~$50 either way — and on a spend-paced
+          line the dollars ARE the KPI, so the hover gives the figure to the cent, plus the ahead/behind
+          gap as an amount rather than just the word. Sits on the outer div so the "served / expected"
+          caption carries it too. (Same fix as Ambio.) */}
+      <div title={(()=>{
+        const money = n => "$"+Number(n||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+        const count = n => Number(n||0).toLocaleString();
+        const ex = metricKind==="spend" ? money : count;
+        const unit = metricKind==="spend" ? "" : " "+(primaryLabel||"impr");
+        if(!primaryRaw && !(exp>0)) return metricKind==="views" ? "Views delivered this period (MTD)" : metricKind==="spend" ? "Spend delivered this period (MTD)" : "Impressions delivered this period (MTD)";
+        const b = (exp!=null&&exp>0) ? ex(exp) : null;
+        const diff = (b!=null&&primaryRaw!=null) ? (primaryRaw-exp) : null;
+        return `Served ${ex(primaryRaw||0)}${unit}`
+             + (b?`\nExpected by today ${b}`:"")
+             + (diff!=null?`\n${diff>=0?"Ahead":"Behind"} by ${ex(Math.abs(diff))}`:"");
+      })()}>
         {primaryFmt
-          ? <div style={{display:"flex",alignItems:"baseline",gap:3,flexWrap:"wrap"}}
-              title={expFmt?`Served ${primaryRaw.toLocaleString()} ${primaryLabel} vs ${exp.toLocaleString()} expected by today — ${primaryRaw>=exp?"ahead of":"behind"} pace.`:undefined}>
+          ? <div style={{display:"flex",alignItems:"baseline",gap:3,flexWrap:"wrap"}}>
               <span style={{fontSize:12,fontWeight:800,color:lightMode?"#0891b2":"#38bdf8",letterSpacing:"-0.01em"}}>{primaryFmt}</span>
               {expFmt && <span style={{fontSize:11,fontWeight:700,color:lightMode?"#0891b2":"#38bdf8"}}>/ {expFmt}</span>}
               <span style={{fontSize:9,color:lmTxtD}}>{primaryLabel}</span>
@@ -12602,7 +12620,9 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
                     {b.vcr>0
                       ? <span style={{fontSize:11,color:"#818cf8",fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}} title="MTD video completion rate">{Math.round(b.vcr)}% <span style={{color:lightMode?"#94a3b8":"#3d5a72",fontWeight:400,fontSize:9}}>VCR</span></span>
                       : <span style={{fontSize:11,color:b.ctr>0?"#00ffb3":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{b.ctr>0?`${b.ctr.toFixed(2)}%`:"—"}</span>}
-                    <span style={{fontSize:11,color:b.spend>0?"#f472b6":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{b.spend>0?`$${Math.round(b.spend).toLocaleString()}`:"—"}</span>
+                    {/* Row rounds; hover gives the cents, which still matter at reconcile. */}
+                    <span title={b.spend>0?`MTD spend $${Number(b.spend).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}`:"No spend recorded this month"}
+                      style={{fontSize:11,color:b.spend>0?"#f472b6":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{b.spend>0?`$${Math.round(b.spend).toLocaleString()}`:"—"}</span>
                   </div>
                   {/* YESTERDAY column — fixed slots same as MTD so values line up
                       vertically across all ad set rows. Renders "—" when there's no
@@ -12616,7 +12636,8 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
                           : "—"}
                       </span>
                       <span style={{fontSize:11,color:(yestClk!=null&&yestClk>0)?"#a3bffa":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{(yestClk!=null&&yestClk>0)?`${yestClk.toLocaleString()} clk`:"—"}</span>
-                      <span style={{fontSize:11,color:(yestSpend!=null&&yestSpend>0)?"#f472b6":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{(yestSpend!=null&&yestSpend>0)?`$${Math.round(yestSpend).toLocaleString()}`:"—"}</span>
+                      <span title={(yestSpend!=null&&yestSpend>0)?`Yesterday's spend $${Number(yestSpend).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}`:"No spend yesterday"}
+                        style={{fontSize:11,color:(yestSpend!=null&&yestSpend>0)?"#f472b6":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{(yestSpend!=null&&yestSpend>0)?`$${Math.round(yestSpend).toLocaleString()}`:"—"}</span>
                     </div>
                   )}
                   {/* Reassign button — opens search modal to move this line to another campaign.
