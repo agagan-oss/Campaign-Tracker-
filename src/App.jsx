@@ -91,11 +91,33 @@ function ingestTeammateExport(raw, cmName, fileName, fileModifiedMs){
     exportedAt: data.exportDate || data.exportedAt || data.savedAt || data.timestamp
                 || (fileModifiedMs ? new Date(fileModifiedMs).toISOString() : null),
     exportVersion: data.exportVersion != null ? data.exportVersion : null,
+    // Whose the file SAYS it is (set from their own "Your name"). Compared against the manager it's
+    // being filed under, so a misfiled file is caught rather than silently re-attributed. Null on
+    // files exported before this shipped, or by someone who never set a name — treated as "can't
+    // tell", never as a mismatch.
+    ownerClaim: (typeof data.exportOwner === "string" && data.exportOwner.trim()) ? data.exportOwner.trim() : null,
     loadedAt: new Date().toISOString(),
     campaigns: camps.map(slimTeamCampaign),
     archive: arch.map(slimTeamCampaign),
     reminders: rems,
   }};
+}
+
+// Does the file's own claim of ownership disagree with the manager it's filed under?
+// Lenient on purpose: only a confident disagreement counts. No claim (older export, or a CM who
+// never set a name) is "can't tell", and loose name forms are treated as the same person —
+// "Nash" vs "Nash Carter", "Adam R." vs "Adam Reyes" — so only a genuinely different person flags.
+function ownerMismatch(rec){
+  const claim = rec && rec.ownerClaim, filed = rec && rec.cm;
+  if(!claim || !filed) return null;
+  const norm = s => String(s).toLowerCase().replace(/[^a-z ]/g," ").replace(/\s+/g," ").trim();
+  const a = norm(claim), b = norm(filed);
+  if(a===b) return null;
+  const aw = a.split(" ").filter(Boolean), bw = b.split(" ").filter(Boolean);
+  // same first name, or either name fully contains the other → same person, differently written
+  if(aw[0] && bw[0] && aw[0]===bw[0]) return null;
+  if(a.includes(b) || b.includes(a)) return null;
+  return { claim, filed };
 }
 
 function loadTeamData(){
@@ -15830,7 +15852,12 @@ function TeamRollupPanel({ onChange }) {
     const text = await f.text();
     const res = ingestTeammateExport(text, who, f.name, f.lastModified);
     if(!res.ok){ setErr(res.error); return; }
-    setErr(""); setPendingName("");
+    // Warn, don't block: the file may legitimately be filed under a different label than the name
+    // its owner typed. But say so loudly, because silently filing Jordan's tracker under Nash would
+    // put Jordan's whole book of business under the wrong manager in the roll-up.
+    const mm = ownerMismatch(res.record);
+    setErr(mm ? `⚠ Loaded — but this file says it's ${mm.claim}'s tracker, and you filed it under ${mm.filed}. If that's wrong, remove it and load it again under the right name.` : "");
+    setPendingName("");
     commit({ ...team, [res.record.cm]: res.record });
   };
   const drop = (cm)=>{ const n={...team}; delete n[cm]; commit(n); };
@@ -27856,6 +27883,11 @@ function AppInner() {
       settings,       // NEW (v4): partner codes, custom platforms, QCI mappings, benchmarks, time zone
       exportDate: new Date().toISOString(),
       exportVersion: 4,
+      // Whose tracker this came from. This is what makes "Your name" load-bearing rather than
+      // cosmetic: when the Director loads a file under a manager's name, the file can now say
+      // whose it actually is, so a file dropped in the wrong manager's slot — or a wrong file
+      // pulled from a Drive folder — is caught instead of silently re-attributing their work.
+      exportOwner: (function(){ try{ return loadUserName() || null; }catch(e){ return null; } })(),
     };
   };
 
@@ -27979,6 +28011,26 @@ function AppInner() {
   // almost certainly wiped (power loss / corruption / cleared cache) — offer a one-click restore instead
   // of the silent "everything's gone" that cost the user a day on 2026-07-29.
   const [recoverySnap, setRecoverySnap] = useState(null);
+  // First run: asked once, to anyone with no name stored.
+  // NOT gated on an empty tracker — a brand-new install SEEDS 11 demo campaigns (verified on a
+  // clean origin), so an "is it empty?" test would never fire for the very person this is for.
+  // `first-run-asked` is what prevents nagging: answer it or dismiss it, and it never returns.
+  const [showFirstRun, setShowFirstRun] = useState(false);
+  const [firstRunName, setFirstRunName] = useState("");
+  useEffect(()=>{
+    try {
+      const have = (localStorage.getItem(USER_NAME_KEY)||"").trim();
+      const asked = localStorage.getItem("first-run-asked")==="1";
+      if(!have && !asked) setShowFirstRun(true);
+    } catch(e){}
+  }, []);
+  const dismissFirstRun = ()=>{ try{ localStorage.setItem("first-run-asked","1"); }catch(e){} setShowFirstRun(false); };
+  const saveFirstRun = ()=>{
+    const v = firstRunName.trim();
+    if(v.length<2) return;
+    try { localStorage.setItem(USER_NAME_KEY, v); localStorage.setItem("first-run-asked","1"); } catch(e){}
+    setShowFirstRun(false);
+  };
   useEffect(() => {
     (async () => {
       try {
@@ -30053,6 +30105,41 @@ function AppInner() {
         setTimeout(()=>{ const el=document.getElementById(`campaign-row-${campId}`); if(el) el.scrollIntoView({behavior:"smooth",block:"center"}); },300);
       }}/>}
       {renewTarget && <RenewModal campaign={renewTarget} allCampaigns={campaigns} onRenew={handleRenew} onExtend={handleExtend} onClose={()=>setRenewTarget(null)}/>}
+      {/* ── First run — ask who this is, once ──────────────────────────────────────────────────
+          Until the rollout, "Your name" was a nice-to-have buried in Config: it only flavoured the
+          Home greeting. With several managers sharing one URL it becomes load-bearing — it's how
+          work gets attributed in the Director roll-up and whose reminders are whose. A blank name
+          in a CM's tracker silently breaks that, and nobody would ever know to go look in Config.
+          So it's asked up front, once, and only when it's actually missing: Austin and anyone who
+          has already set a name never see this. Deliberately ONE question, not an onboarding
+          wizard — everything else about the tracker can be discovered by using it. */}
+      {showFirstRun && (
+        <div style={{position:"fixed",inset:0,background:"#000c",zIndex:100001,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
+          <div style={{background:lightMode?"#ffffff":"#0c1625",border:`1px solid ${lightMode?"#e2e8f0":"#1e3a5f"}`,borderRadius:14,padding:"26px 28px",maxWidth:460,width:"100%",boxShadow:"0 20px 60px #000a"}}>
+            <div style={{fontSize:19,fontWeight:800,color:lightMode?"#0f172a":"#edf4ff",marginBottom:8}}>👋 Welcome — who's tracker is this?</div>
+            <div style={{fontSize:13,lineHeight:1.65,color:lightMode?"#475569":"#a8c2dc",marginBottom:16}}>
+              Your name labels your campaigns and your reminders. Everyone on the team uses this same
+              link, and each person's tracker stays entirely their own — this is just how yours knows it's yours.
+            </div>
+            <input autoFocus value={firstRunName} onChange={e=>setFirstRunName(e.target.value)}
+              onKeyDown={e=>{ if(e.key==="Enter" && firstRunName.trim().length>=2) saveFirstRun(); }}
+              placeholder="e.g. Nash Carter"
+              style={{width:"100%",background:lightMode?"#f8fafc":"#0e1a2e",border:`1px solid ${lightMode?"#cbd5e1":"#334155"}`,
+                borderRadius:9,padding:"11px 13px",color:lightMode?"#0f172a":"#d8eaf8",fontSize:15,fontWeight:600,outline:"none",marginBottom:14}}/>
+            <button onClick={saveFirstRun} disabled={firstRunName.trim().length<2} className="glow-btn"
+              style={{width:"100%",background:firstRunName.trim().length<2?(lightMode?"#e2e8f0":"#162236"):(lightMode?"#00e19e":"#002e24"),
+                border:`1px solid ${firstRunName.trim().length<2?(lightMode?"#cbd5e1":"#334155"):(lightMode?"#00c896":"#00c89660")}`,
+                borderRadius:9,padding:"12px 0",color:firstRunName.trim().length<2?(lightMode?"#94a3b8":"#64748b"):(lightMode?"#06222b":"#00e5a0"),
+                fontSize:14,fontWeight:800,cursor:firstRunName.trim().length<2?"default":"pointer"}}>
+              Start tracking
+            </button>
+            <div style={{fontSize:11,color:lightMode?"#94a3b8":"#64748b",marginTop:11,textAlign:"center"}}>
+              You can change it any time in Config → Your name.{" "}
+              <span onClick={dismissFirstRun} style={{cursor:"pointer",textDecoration:"underline"}}>Skip for now</span>
+            </div>
+          </div>
+        </div>
+      )}
       {/* ── Auto-recovery prompt — tracker opened empty but a durable IndexedDB safety copy exists ── */}
       {recoverySnap && (
         <div style={{position:"fixed",inset:0,background:"#000c",zIndex:100000,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
