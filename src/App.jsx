@@ -285,7 +285,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/20/2026c";
+const APP_VERSION = "12/20/2026d";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -24892,8 +24892,13 @@ function DirectorModeRow({ lightMode=false }) {
   // unexplained "Director mode" checkbox in a CM's settings is both clutter and an invitation to
   // poke at something that isn't theirs. So the row only renders once the flag exists on this
   // browser — turned on the first time by visiting the app with ?director=1, which a CM has no
-  // reason to type. Once on, the row stays visible so it can be turned back OFF; the URL also keeps
-  // revealing it, so switching it off by accident is never a dead end.
+  // reason to type.
+  //
+  // `revealed` LATCHES: the first version of this hid the row the instant you unticked the box, so
+  // turning Director mode off made the control that turns it back on vanish under your cursor. It
+  // was recoverable (?director=1 again) but it read as a one-way door, which is its own bug. Once
+  // the row has been shown in this page session it stays shown, so unticking is plainly reversible
+  // — it only disappears on the NEXT load, by which point the choice was deliberate.
   const [urlUnlock] = React.useState(()=>{
     try{
       if(new URLSearchParams(location.search).get("director")!=="1") return false;
@@ -24902,7 +24907,9 @@ function DirectorModeRow({ lightMode=false }) {
     }catch{ return false; }
   });
   React.useEffect(()=>{ if(urlUnlock && !on){ setOn(true); setNeedsReload(true); } }, [urlUnlock]);
-  if(!on && !urlUnlock) return null;
+  const shownOnce = React.useRef(on || urlUnlock);
+  if(on || urlUnlock) shownOnce.current = true;
+  if(!shownOnce.current) return null;
   return (
     <div style={{marginTop:11,paddingTop:11,borderTop:`1px solid ${lightMode?"#eef2f7":"#13243d"}`}}>
       <label style={{display:"flex",alignItems:"center",gap:9,cursor:"pointer"}}>
