@@ -54,6 +54,9 @@ const CSV_MAPPINGS_KEY = "campaign-tracker-csv-mappings";
 const DIRECTOR_MODE_KEY = "director-mode";      // "1" = Director UI unlocked (per-browser, per-person)
 const TEAM_DATA_KEY     = "director-team-data"; // { [cm]: TeamRecord } — READ-ONLY teammate snapshots
 const DIRECTOR_SELF_KEY = "director-self-name"; // what to label Austin's own rows in the roll-up
+// A CM's own Revenue tab publishes its per-month totals here, and the EXPORT carries them. The org
+// roll-up adds these up instead of recomputing — see the note where it's built in RevenueDashboard.
+const REVENUE_SUMMARY_KEY = "revenue-summary";
 
 // A full export is ~2.5MB, but the roll-up only ever shows campaign-level facts — never per-day
 // history. Stripping the heavy time-series arrays takes a teammate's campaigns from ~0.68MB to
@@ -96,6 +99,10 @@ function ingestTeammateExport(raw, cmName, fileName, fileModifiedMs){
     // files exported before this shipped, or by someone who never set a name — treated as "can't
     // tell", never as a mismatch.
     ownerClaim: (typeof data.exportOwner === "string" && data.exportOwner.trim()) ? data.exportOwner.trim() : null,
+    // Money comes from THEIR tracker's own math, never recomputed here (see slimTeamCampaign).
+    // null when their file predates this feature or they've never opened their Revenue tab.
+    revenueSummary: (data.revenueSummary && typeof data.revenueSummary === "object" && data.revenueSummary.months)
+                      ? data.revenueSummary : null,
     loadedAt: new Date().toISOString(),
     campaigns: camps.map(slimTeamCampaign),
     archive: arch.map(slimTeamCampaign),
@@ -16201,6 +16208,219 @@ function TeamRollupPanel({ onChange }) {
   );
 }
 
+// Add up per-manager revenue summaries into one org picture, for a given month.
+// Pure function, so it's testable without the UI. `own` is the Director's own summary (same shape).
+// Managers with no summary are NOT treated as zero — they're returned in `missing` so the view can say
+// "we don't know" rather than quietly understating the org's revenue.
+function orgMoney(ownName, own, team, month){
+  const perManager = [];
+  const byVendor = {};
+  const missing = [];
+  const add = (name, sum)=>{
+    if(!sum || !sum.months){ missing.push(name); return; }
+    const m = sum.months[month];
+    if(!m){ perManager.push({ name, rev:0, revRealized:0, spend:0, profit:0, campaigns:0, pending:0,
+                              computedAt:sum.computedAt, noData:true }); return; }
+    // revRealized (tracked revenue) is the profit/margin base — see the note where this is built.
+    // Older files predate the field; fall back to rev so they still total, rather than reading 0.
+    perManager.push({ name, rev:m.rev||0, revRealized:(m.revRealized!=null?m.revRealized:(m.rev||0)),
+                      spend:m.spend||0, deviceFee:m.deviceFee||0,
+                      profit:m.profit||0, campaigns:m.campaigns||0, pending:m.pending||0,
+                      pendingRev:m.pendingRev||0, computedAt:sum.computedAt, noData:false });
+    Object.keys(m.byVendor||{}).forEach(v=>{
+      const b = byVendor[v] || (byVendor[v] = { rev:0, revRealized:0, spend:0, deviceFee:0, profit:0, campaigns:0, managers:new Set() });
+      const s = m.byVendor[v];
+      b.rev += s.rev||0; b.revRealized += (s.revRealized!=null?s.revRealized:(s.rev||0));
+      b.spend += s.spend||0; b.deviceFee += s.deviceFee||0;
+      b.profit += s.profit||0; b.campaigns += s.campaigns||0; b.managers.add(name);
+    });
+  };
+  add(ownName || "Me", own);
+  Object.keys(team||{}).sort().forEach(k=> add((team[k] && team[k].cm) || k, team[k] && team[k].revenueSummary));
+  const r2 = n => Math.round(n*100)/100;
+  const tot = perManager.reduce((a,p)=>({ rev:a.rev+p.rev, revRealized:a.revRealized+p.revRealized,
+    spend:a.spend+p.spend, deviceFee:a.deviceFee+(p.deviceFee||0), profit:a.profit+p.profit,
+    campaigns:a.campaigns+p.campaigns, pending:a.pending+p.pending }),
+    {rev:0,revRealized:0,spend:0,deviceFee:0,profit:0,campaigns:0,pending:0});
+  const vendors = Object.keys(byVendor).map(v=>({ vendor:v, ...byVendor[v],
+      rev:r2(byVendor[v].rev), revRealized:r2(byVendor[v].revRealized),
+      spend:r2(byVendor[v].spend), profit:r2(byVendor[v].profit),
+      managers:[...byVendor[v].managers] }))
+    .sort((a,b)=> b.profit - a.profit);
+  return {
+    month,
+    // Margin is on TRACKED revenue, matching the Revenue tab's "on tracked revenue" tile — dividing by
+    // total revenue would understate it by whatever is still awaiting spend.
+    total: { rev:r2(tot.rev), revRealized:r2(tot.revRealized), spend:r2(tot.spend),
+             deviceFee:r2(tot.deviceFee), profit:r2(tot.profit),
+             margin: tot.revRealized>0 ? (tot.profit/tot.revRealized)*100 : null,
+             campaigns:tot.campaigns, pending:tot.pending },
+    perManager: perManager.map(p=>({ ...p, rev:r2(p.rev), revRealized:r2(p.revRealized),
+                                     spend:r2(p.spend), profit:r2(p.profit),
+                                     margin: p.revRealized>0 ? (p.profit/p.revRealized)*100 : null }))
+                          .sort((a,b)=> b.profit - a.profit),
+    vendors,
+    missing,   // managers whose file carried no revenue summary — shown, never counted as zero
+  };
+}
+
+// Which months any manager has money for, newest first — so the picker only offers real months.
+function orgMoneyMonths(own, team){
+  const s = new Set();
+  const take = sum => { if(sum && sum.months) Object.keys(sum.months).forEach(m=>s.add(m)); };
+  take(own);
+  Object.keys(team||{}).forEach(k=> take(team[k] && team[k].revenueSummary));
+  return [...s].sort().reverse();
+}
+// Which month to land on. NOT simply the newest: a summary spans a campaign's whole flight, so the
+// newest key can be a future month that exists only because a flight runs into it — opening the org
+// dashboard on "2027-05" with every figure $0 reads as broken. Prefer the month we're actually in,
+// then the newest month that has any tracked revenue, and only then the newest key at all.
+function defaultOrgMonth(months, own, team){
+  if(!months || !months.length) return null;
+  // moStr() is local to RevenueDashboard, so spell it out here rather than reaching for it.
+  const n = pacingNow();
+  const nowMo = `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,"0")}`;
+  if(months.includes(nowMo)) return nowMo;
+  const hasMoney = m => {
+    const chk = sum => { const x = sum && sum.months && sum.months[m];
+      return !!x && ((x.revRealized!=null?x.revRealized:x.rev) > 0 || x.spend > 0); };
+    if(chk(own)) return true;
+    return Object.keys(team||{}).some(k=> chk(team[k] && team[k].revenueSummary));
+  };
+  return months.find(hasMoney) || months[0];
+}
+
+// Org money — revenue, cost and margin across every manager, by manager and by vendor.
+// This is the piece that makes the roll-up a dashboard rather than a campaign list.
+function OrgMoneyPanel({ ownName="Me", team={}, month, months=[], onMonth=()=>{} }) {
+  const _l = _lm;
+  const own = React.useMemo(()=>{ try{ const s=localStorage.getItem(REVENUE_SUMMARY_KEY); return s?JSON.parse(s):null; }catch(e){ return null; } },[]);
+  const data = React.useMemo(()=> orgMoney(ownName, own, team, month), [ownName, own, team, month]);
+  const [tab, setTab] = React.useState("manager");
+
+  const money = n => (n<0?"-":"") + "$" + Math.abs(Math.round(n)).toLocaleString();
+  const pct = n => n==null ? "—" : `${n.toFixed(1)}%`;
+  const txt = _l?"#0f172a":"#e2e8f0", dim = _l?"#64748b":"#7a9bbf";
+  const good = "#22c55e", bad = "#ef4444", warn = _l?"#b45309":"#fbbf24";
+
+  if(!own && !Object.keys(team).length) return null;
+
+  const tile = (label, val, sub, color) => (
+    <div style={{flex:1,minWidth:120,padding:"8px 11px",borderRadius:8,
+      background:_l?"#fff":"#0e1a2e",border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`}}>
+      <div style={{fontSize:10,fontWeight:700,color:dim,letterSpacing:.3}}>{label}</div>
+      <div style={{fontSize:17,fontWeight:800,color:color||txt,lineHeight:1.25}}>{val}</div>
+      {sub && <div style={{fontSize:10,color:dim}}>{sub}</div>}
+    </div>
+  );
+
+  return (
+    <div style={{border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`,borderRadius:10,padding:12,marginBottom:14,
+      background:_l?"#f8fafc":"#0b1628"}}>
+      <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:10}}>
+        <span style={{fontSize:12.5,fontWeight:800,color:txt}}>💵 Org money</span>
+        <select value={month} onChange={e=>onMonth(e.target.value)}
+          style={{padding:"3px 7px",fontSize:11.5,borderRadius:6,border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,
+            background:_l?"#fff":"#0e1a2e",color:txt}}>
+          {months.map(m=><option key={m} value={m}>{m}</option>)}
+        </select>
+        <span style={{fontSize:11,color:dim}}>
+          {data.perManager.length} manager{data.perManager.length!==1?"s":""} · {data.total.campaigns} campaigns billing
+        </span>
+        {data.total.pending>0 && (
+          <span title={`${data.total.pending} campaigns have revenue booked but no spend recorded yet this month, so profit and margin here read HIGH until their spend lands. Normal mid-month; it settles as check-ins come in.`}
+            style={{fontSize:10.5,fontWeight:800,color:warn,background:_l?"#fef3c7":"#3a2a08",
+              padding:"2px 7px",borderRadius:999,cursor:"help"}}>⚠ {data.total.pending} awaiting spend</span>
+        )}
+        {data.missing.length>0 && (
+          <span title={`No revenue summary in ${data.missing.join(", ")}'s file — their revenue is NOT in these totals. It appears once they open their Revenue tab and back up again. They are not counted as zero.`}
+            style={{fontSize:10.5,fontWeight:800,color:bad,background:_l?"#fee2e2":"#3a1010",
+              padding:"2px 7px",borderRadius:999,cursor:"help"}}>⚠ {data.missing.length} not reporting</span>
+        )}
+        <span style={{flex:1}}/>
+        {["manager","vendor"].map(k=>(
+          <button key={k} onClick={()=>setTab(k)}
+            style={{padding:"3px 10px",fontSize:11,fontWeight:tab===k?800:600,borderRadius:6,
+              border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`,cursor:"pointer",
+              background: tab===k ? (_l?"#dbeafe":"#0a2540") : "transparent",
+              color: tab===k ? (_l?"#1d4ed8":"#00d9ff") : dim}}>
+            By {k}
+          </button>
+        ))}
+      </div>
+
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:10}}>
+        {/* Mirrors the Revenue tab's own Revenue tile exactly — tracked revenue as the figure, pending
+            as a sub-line. Showing total billed here instead would make a one-manager cross-check
+            disagree with that manager's own tab, which is the fastest way to lose trust in a roll-up. */}
+        {tile("REVENUE", money(data.total.revRealized),
+          data.total.rev - data.total.revRealized > 0
+            ? `+ ${money(data.total.rev - data.total.revRealized)} pending (no spend yet)`
+            : "campaigns with spend")}
+        {tile("MEDIA COST", money(data.total.spend + data.total.deviceFee))}
+        {tile("PROFIT", money(data.total.profit), "on tracked revenue", data.total.profit>=0?good:bad)}
+        {tile("MARGIN", pct(data.total.margin), "on tracked revenue")}
+      </div>
+
+      <div style={{display:"flex",flexDirection:"column",gap:3}}>
+        {tab==="manager" ? data.perManager.map(p=>(
+          <div key={p.name} style={{display:"flex",alignItems:"center",gap:9,fontSize:11.5,color:_l?"#334155":"#c7d9ea",padding:"3px 0",
+            borderBottom:`1px solid ${_l?"#f1f5f9":"#101f36"}`}}>
+            <span style={{fontWeight:700,minWidth:150,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}
+              title={p.name===ownName?"Your own campaigns":p.name}>
+              {p.name}{p.name===ownName?" (you)":""}
+            </span>
+            {p.noData
+              ? <span style={{color:dim,fontStyle:"italic"}}>nothing billing in {month}</span>
+              : <>
+                  {/* TRACKED revenue, same basis as the tile above and as this manager's own Revenue
+                      tab. Showing total billed here made a manager's row exceed the whole org's
+                      headline revenue, which looks like a bug even though both were "right". */}
+                  <span style={{minWidth:92,textAlign:"right"}}
+                    title={p.rev>p.revRealized ? `${money(p.revRealized)} tracked + ${money(p.rev-p.revRealized)} awaiting spend = ${money(p.rev)} billed` : null}>
+                    {money(p.revRealized)}
+                  </span>
+                  <span style={{minWidth:92,textAlign:"right",color:dim}}>{money(p.spend)}</span>
+                  <span style={{minWidth:92,textAlign:"right",fontWeight:700,color:p.profit>=0?good:bad}}>{money(p.profit)}</span>
+                  <span style={{minWidth:56,textAlign:"right",color:dim}}>{pct(p.margin)}</span>
+                  <span style={{color:dim}}>{p.campaigns} camp{p.pending>0?` · ${p.pending} awaiting spend`:""}</span>
+                </>}
+          </div>
+        )) : data.vendors.map(v=>(
+          <div key={v.vendor} style={{display:"flex",alignItems:"center",gap:9,fontSize:11.5,color:_l?"#334155":"#c7d9ea",padding:"3px 0",
+            borderBottom:`1px solid ${_l?"#f1f5f9":"#101f36"}`}}>
+            <span style={{fontWeight:700,minWidth:150,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}
+              title={`${v.vendor} — run by ${v.managers.join(", ")}`}>{v.vendor}</span>
+            <span style={{minWidth:92,textAlign:"right"}}
+              title={v.rev>v.revRealized ? `${money(v.revRealized)} tracked + ${money(v.rev-v.revRealized)} awaiting spend` : null}>
+              {money(v.revRealized)}
+            </span>
+            <span style={{minWidth:92,textAlign:"right",color:dim}}>{money(v.spend)}</span>
+            <span style={{minWidth:92,textAlign:"right",fontWeight:700,color:v.profit>=0?good:bad}}>{money(v.profit)}</span>
+            <span style={{minWidth:56,textAlign:"right",color:dim}}>{v.revRealized>0?pct((v.profit/v.revRealized)*100):"—"}</span>
+            <span style={{color:dim}}>{v.campaigns} camp · {v.managers.length} mgr{v.managers.length!==1?"s":""}</span>
+          </div>
+        ))}
+        {!data.vendors.length && tab==="vendor" && (
+          <div style={{fontSize:11,color:dim,fontStyle:"italic",padding:"4px 0"}}>No vendor detail for {month} yet.</div>
+        )}
+      </div>
+
+      {/* Say where the numbers came from. Austin cross-checks against his own Revenue tab, and a
+          figure with no provenance is a figure he won't trust. */}
+      <div style={{fontSize:10,color:dim,marginTop:8,lineHeight:1.5}}>
+        Each manager's figures are computed by <b style={{color:_l?"#475569":"#9fb8b5"}}>their own</b> Revenue tab
+        and carried in their backup — never recalculated here, so they reconcile with what that manager sees.
+        {data.perManager.some(p=>p.computedAt) && (()=>{
+          const oldest = data.perManager.filter(p=>p.computedAt).sort((a,b)=>a.computedAt.localeCompare(b.computedAt))[0];
+          return <> Oldest figures: <b style={{color:_l?"#475569":"#9fb8b5"}}>{oldest.name}</b>, {fmtDate(oldest.computedAt.slice(0,10))}.</>;
+        })()}
+      </div>
+    </div>
+  );
+}
+
 // Assignment list — "I gave Nash this client." Shows whether it's actually been built yet.
 // Sits beside the roll-up because the two answer opposite questions: the roll-up shows what exists,
 // this shows what should.
@@ -16295,6 +16515,7 @@ function ReportsTabWrapper({ campaigns=[], archive=[] }) {
   // Director mode is per-person and per-browser: a CM who opens the same URL never sees any of this.
   const [directorMode] = React.useState(()=>{ try{ return localStorage.getItem(DIRECTOR_MODE_KEY)==="1"; }catch{ return false; } });
   const [team, setTeam] = React.useState(()=>loadTeamData());
+  const [orgMonth, setOrgMonth] = React.useState(null);   // null = newest month any manager reports
   const selfName = React.useMemo(()=>{ try{ return localStorage.getItem(DIRECTOR_SELF_KEY) || loadUserName() || "Me"; }catch{ return "Me"; } },[]);
   // THE roll-up list. Computed for the VIEW only — never saved, never written back to STORAGE_KEY.
   const orgCampaigns = React.useMemo(
@@ -16314,6 +16535,12 @@ function ReportsTabWrapper({ campaigns=[], archive=[] }) {
       {/* The roll-up panel sits above Org Overview only — the Client Report builder is a per-client
           deliverable and has no business pulling in other managers' campaigns. */}
       {directorMode && view==="overview" && <TeamRollupPanel onChange={setTeam}/>}
+      {directorMode && view==="overview" && (()=>{
+        const own = (()=>{ try{ const s=localStorage.getItem(REVENUE_SUMMARY_KEY); return s?JSON.parse(s):null; }catch(e){ return null; } })();
+        const ms = orgMoneyMonths(own, team);
+        const month = orgMonth && ms.includes(orgMonth) ? orgMonth : defaultOrgMonth(ms, own, team);
+        return month ? <OrgMoneyPanel ownName={selfName} team={team} month={month} months={ms} onMonth={setOrgMonth}/> : null;
+      })()}
       {directorMode && view==="overview" && (
         <AssignmentsPanel ownCampaigns={campaigns} ownName={selfName} team={team}
           cmOptions={Object.keys(team).sort()}/>
@@ -21185,7 +21412,7 @@ function MonthMetricsEditor({ monthLabel, platform, isCPV, rate, modeledCpm, cur
   );
 }
 
-function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=()=>{}, onLockCampaign=()=>{}, onSetRate=()=>{}, onSetDeviceSurcharge=()=>{}, onSetMonthMetrics=()=>{}, onCloseoutFlight=()=>{}, monthResetAvailable=false, onCloseMonth=()=>{}, confirm=async()=>true }) {
+function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=()=>{}, onLockCampaign=()=>{}, onSetRate=()=>{}, onSetDeviceSurcharge=()=>{}, onSetMonthMetrics=()=>{}, onCloseoutFlight=()=>{}, monthResetAvailable=false, onCloseMonth=()=>{}, confirm=async()=>true, onRevenueSummary=()=>{} }) {
   // Revenue tab filter/sort state persists to localStorage so the view sticks
   // across sessions. Same pattern as Pacing/Campaigns tabs. focusMonth is
   // intentionally NOT persisted — it's typically the current month and would be
@@ -22172,6 +22399,66 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=(
       pCol: PLT_COLORS[c.platform]||PLT_COLORS.default,
     };
   });
+
+  // ── Revenue summary for the org roll-up ──────────────────────────────────────
+  // THE REASON THIS EXISTS: the Director's roll-up must NEVER recompute a teammate's revenue from
+  // their exported file. The money math here depends on monthly backups, metricSeries and the
+  // per-vendor snapshot fields — and slimTeamCampaign STRIPS most of those to keep files small.
+  // Recomputing from a slimmed record resolves prior delivery to 0, which breaks the flight-cumulative
+  // cap and OVER-BILLS the campaign. So each CM's own tracker publishes a small summary computed with
+  // the authoritative math on the FULL data, and the roll-up only ever adds those up.
+  // `rows` is the same array that feeds the tiles, the chart and the Export P&L, so a manager's
+  // contribution to the org total reconciles exactly with their own Revenue tab — if it didn't, the
+  // org dashboard would be worthless the first time Austin cross-checked it.
+  // PROFIT IS NOT `revenue - spend`. A campaign with revenue booked but no spend recorded yet is
+  // PENDING: its revenue must be excluded from the profit base, or the month reads wildly profitable
+  // until the spend lands. This tripped the first version of this summary — it reported December at
+  // $35.6k profit while the Revenue tab's own chart said $17k, because 28 pending campaigns had their
+  // revenue counted against no cost. So the month totals come straight from `monthTotals`, the rollup
+  // the tiles, chart and Export P&L all share (profit = revenueWithSpend − spend − deviceFee, margin on
+  // tracked revenue), and the per-vendor split applies the identical realized-only rule.
+  const revenueSummary = React.useMemo(()=>{
+    const r2 = n => Math.round(n*100)/100;
+    const out = { computedAt: new Date().toISOString(), thisMonth, months: {} };
+    months.forEach(mo=>{
+      const t = monthTotals[mo];
+      if(!t) return;
+      // Per-vendor, from the same per-campaign cells the table shows, with the realized-only rule.
+      const byVendor = {};
+      let campaigns = 0;
+      rows.forEach(r=>{
+        const cell = r.monthCells[mo];
+        if(!cell) return;
+        const cr = cell.rev || 0, cs = cell.spend, cd = cell.deviceFee || 0;
+        if(!cr && cs==null) return;                      // nothing happened for this campaign this month
+        campaigns++;
+        const v = vendorOf(r.c.platform);
+        const b = byVendor[v] || (byVendor[v] = { rev:0, revRealized:0, spend:0, deviceFee:0, campaigns:0, pending:0 });
+        b.rev += cr; b.campaigns++;
+        if(cs != null){ b.revRealized += cr; b.spend += cs; b.deviceFee += cd; }
+        else if(cr > 0) b.pending++;
+      });
+      if(!campaigns) return;                             // don't ship empty months
+      Object.keys(byVendor).forEach(v=>{ const b=byVendor[v];
+        byVendor[v] = { rev:r2(b.rev), revRealized:r2(b.revRealized), spend:r2(b.spend),
+                        deviceFee:r2(b.deviceFee), profit:r2(b.revRealized-b.spend-b.deviceFee),
+                        campaigns:b.campaigns, pending:b.pending }; });
+      out.months[mo] = {
+        rev:         r2(t.revenue),                      // everything billed, pending included
+        revRealized: r2(t.revenueWithSpend),             // the profit base — tracked revenue only
+        spend:       r2(t.spend),
+        deviceFee:   r2(t.deviceFee || 0),
+        profit:      r2(t.revenueWithSpend - t.spend - (t.deviceFee||0)),
+        pendingRev:  r2(t.pendingRev || 0),
+        pending:     t.pendingCount || 0,                // campaigns awaiting spend
+        campaigns, byVendor,
+      };
+    });
+    return out;
+  }, [rows, months, monthTotals, thisMonth]);
+  // Hand it up to the app, which persists it so the EXPORT carries it even when the Revenue tab
+  // isn't open at export time.
+  React.useEffect(()=>{ try{ onRevenueSummary(revenueSummary); }catch(e){} }, [revenueSummary]);
 
   // ── Pre-close data-gap audit ─────────────────────────────────────────────────
   // Catch campaigns (running in the focused month) that would lock into the P&L as $0 revenue or a
@@ -28332,6 +28619,11 @@ function AppInner() {
       // whose it actually is, so a file dropped in the wrong manager's slot — or a wrong file
       // pulled from a Drive folder — is caught instead of silently re-attributing their work.
       exportOwner: (function(){ try{ return loadUserName() || null; }catch(e){ return null; } })(),
+      // Per-month revenue/cost/profit computed by THIS tracker's own Revenue tab, on its full data.
+      // The Director's roll-up sums these; it must never recompute money from the slimmed campaigns.
+      // Absent if this person has never opened their Revenue tab — the roll-up says so plainly rather
+      // than showing a confident zero.
+      revenueSummary: (function(){ try{ const s=localStorage.getItem(REVENUE_SUMMARY_KEY); return s?JSON.parse(s):null; }catch(e){ return null; } })(),
     };
   };
 
@@ -29591,7 +29883,9 @@ function AppInner() {
             try{ localStorage.setItem("campaign-tracker-zeus-prompt", prompt); }catch{}
           }}/>
         ) : activeTab==="revenue" ? (
-          <RevenueDashboard monthPnl={monthPnl} campaigns={revenueCampaigns} onEdit={(camp,tab)=>{
+          <RevenueDashboard monthPnl={monthPnl} campaigns={revenueCampaigns}
+            onRevenueSummary={(s)=>{ try{ localStorage.setItem(REVENUE_SUMMARY_KEY, JSON.stringify(s)); }catch(e){} }}
+            onEdit={(camp,tab)=>{
             // The Revenue tab lists active+archive merged (revenueCampaigns), and an archived entry carries
             // a transient _fromArchive flag plus an endDate CAPPED to its archive date (for the revenue math).
             // Edit the REAL archive record instead so the modal shows the true flight and the save (which
