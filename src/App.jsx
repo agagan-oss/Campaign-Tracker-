@@ -39,6 +39,100 @@ const REMINDERS_KEY = "campaign-tracker-reminders";
 const ACTIVITY_KEY = "campaign-tracker-activity";
 const ARCHIVE_KEY = "campaign-tracker-archive";
 const CSV_MAPPINGS_KEY = "campaign-tracker-csv-mappings";
+
+// ══ DIRECTOR MODE — team roll-up (read-only) ═══════════════════════════════════════════════════
+// Austin became Director 12/20/2026. He keeps running ~100 campaigns himself, AND needs a birds-eye
+// view of 3–5 CMs. Each CM's tracker auto-backs-up to their OWN Google Drive subfolder (Drive
+// permissions keep CMs from seeing each other — see Multi-CM-Rollout-Plan.md); the Director loads
+// those files here.
+//
+// ⚠ THE ONE RULE THIS FILE EXISTS TO ENFORCE: teammate data is READ-ONLY and lives in its own
+// storage key. It is NEVER merged into STORAGE_KEY, never written back, never saved by any normal
+// save path. The roll-up list is computed on the fly for the VIEW only. If you are tempted to push
+// a teammate campaign into `campaigns` state — don't; that is how one person's numbers end up in
+// another person's tracker, which is the whole thing we're protecting against.
+const DIRECTOR_MODE_KEY = "director-mode";      // "1" = Director UI unlocked (per-browser, per-person)
+const TEAM_DATA_KEY     = "director-team-data"; // { [cm]: TeamRecord } — READ-ONLY teammate snapshots
+const DIRECTOR_SELF_KEY = "director-self-name"; // what to label Austin's own rows in the roll-up
+
+// A full export is ~2.5MB, but the roll-up only ever shows campaign-level facts — never per-day
+// history. Stripping the heavy time-series arrays takes a teammate's campaigns from ~0.68MB to
+// ~0.23MB (measured on a real 149-campaign export), so 5 teammates cost ~1.2MB instead of ~3.4MB.
+// Everything else is kept verbatim, so Org Overview keeps working without enumerating fields.
+const TEAM_HEAVY_FIELDS = ["metricSeries","ttdSnapshots","snapSnapshots","metaSnapshots","dspSnapshots",
+                           "checkInLog","history","priorBreakdown","dailySeries","monthlyMetrics"];
+function slimTeamCampaign(c){
+  const out = {};
+  Object.keys(c||{}).forEach(k=>{ if(!TEAM_HEAVY_FIELDS.includes(k)) out[k]=c[k]; });
+  return out;
+}
+
+// Turn a teammate's exported JSON into a stored record. Returns {ok, record} or {ok:false, error}.
+// Deliberately tolerant about shape (an export's top-level keys have changed over time) but strict
+// about one thing: it must actually look like a tracker export, so a stray file can't land here.
+function ingestTeammateExport(raw, cmName, fileName, fileModifiedMs){
+  let data = raw;
+  try { if(typeof raw==="string") data = JSON.parse(raw); }
+  catch(e){ return {ok:false, error:"That file isn't valid JSON — re-export it from the tracker."}; }
+  if(!data || typeof data!=="object") return {ok:false, error:"That file isn't a tracker export."};
+  const camps = Array.isArray(data.campaigns) ? data.campaigns : null;
+  if(!camps) return {ok:false, error:"No campaigns found — is this a tracker export (↓ JSON), not a CSV or a report?"};
+  const arch = Array.isArray(data.archive) ? data.archive : (Array.isArray(data.archived) ? data.archived : []);
+  const rems = Array.isArray(data.reminders) ? data.reminders : [];
+  // exportedAt is when THEY exported; loadedAt is when the Director pulled it in. Both matter:
+  // the first tells you how stale their numbers are, the second how stale your copy is.
+  // `exportDate` is the real field the tracker writes (verified against a live export) — the others
+  // are tolerated in case an older//newer export spells it differently. fileModifiedMs is the last
+  // resort: the OS write time, which for a Drive-synced backup IS when they exported.
+  // exportVersion catches a CM running a stale build — the shared-URL drift risk, made visible.
+  return {ok:true, record:{
+    cm: String(cmName||"").trim() || "Unnamed",
+    fileName: String(fileName||""),
+    exportedAt: data.exportDate || data.exportedAt || data.savedAt || data.timestamp
+                || (fileModifiedMs ? new Date(fileModifiedMs).toISOString() : null),
+    exportVersion: data.exportVersion != null ? data.exportVersion : null,
+    loadedAt: new Date().toISOString(),
+    campaigns: camps.map(slimTeamCampaign),
+    archive: arch.map(slimTeamCampaign),
+    reminders: rems,
+  }};
+}
+
+function loadTeamData(){
+  try { const r = JSON.parse(localStorage.getItem(TEAM_DATA_KEY) || "{}"); return (r && typeof r==="object") ? r : {}; }
+  catch(e){ return {}; }
+}
+function saveTeamData(obj){
+  try { localStorage.setItem(TEAM_DATA_KEY, JSON.stringify(obj||{})); return true; } catch(e){ return false; }
+}
+
+// Freshness — the single biggest "drop the ball" risk with file-based roll-up is reading a stale
+// file and not KNOWING it. So staleness is surfaced, never silent. Measured from when THEY
+// exported (falling back to when we loaded it, which is never newer than the data itself).
+function teamFreshness(rec, nowMs){
+  const stamp = rec && (rec.exportedAt || rec.loadedAt);
+  if(!stamp) return {days:null, label:"unknown", tone:"stale"};
+  const t = new Date(stamp).getTime();
+  if(!isFinite(t)) return {days:null, label:"unknown", tone:"stale"};
+  const hrs = Math.max(0, ((nowMs||Date.now()) - t) / 36e5);
+  const days = Math.floor(hrs/24);
+  const label = hrs < 1 ? "just now" : hrs < 24 ? `${Math.floor(hrs)}h ago` : days===1 ? "1 day ago" : `${days} days ago`;
+  // 2+ days is the same threshold the Pacing "went dark" overlay uses — a CM who hasn't opened
+  // their tracker in 2 days has numbers you shouldn't be making calls on.
+  return {days, label, tone: hrs < 36 ? "fresh" : hrs < 72 ? "aging" : "stale"};
+}
+
+// The merged list handed to Org Overview. Each campaign is TAGGED with its manager — and the tag
+// comes from WHICH FILE it arrived in, not from hand-assignment: every campaign in a teammate's
+// export is by definition theirs. `_cmReadOnly` marks rows that must never be edited.
+function mergedOrgCampaigns(ownCampaigns, ownName, teamData){
+  const out = (ownCampaigns||[]).map(c=>({ ...c, _cm: ownName || "Me" }));
+  Object.keys(teamData||{}).forEach(cm=>{
+    const rec = teamData[cm];
+    (rec && rec.campaigns || []).forEach(c=>{ out.push({ ...c, _cm: rec.cm || cm, _cmReadOnly:true }); });
+  });
+  return out;
+}
 // Which Quick Check-in FILE SOURCE a tracker platform's delivery comes from — used to seed check-in
 // name-memory (so e.g. a mid-flight tactic switch's campaigns are REMEMBERED on the next drop, not
 // re-matched by a weak fuzzy score). Mirrors SOURCE_PLATFORMS (the inverse map) in QuickCheckInPanel.
@@ -75,7 +169,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/20/2026a";
+const APP_VERSION = "DIR-12/20/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -15374,6 +15468,19 @@ function OrgMatrixView({ campaigns=[] }) {
   const [expanded, setExpanded] = React.useState(()=>new Set());
   const toggleExpand = (k)=> setExpanded(prev=>{ const n=new Set(prev); n.has(k)?n.delete(k):n.add(k); return n; });
   const rows = React.useMemo(()=> (campaigns||[]).filter(c=>c && (inclArchived || c.status!=="archived")), [campaigns, inclArchived]);
+  // Who's running this client, in priority order:
+  //   1. a manager you assigned by hand in this view  — your explicit call always wins
+  //   2. the file the campaigns came from (_cm)        — auto-attribution for teammates' rolled-up data
+  //   3. your own name                                 — anything in YOUR tracker is yours
+  // Two managers on one client shows both rather than picking one silently.
+  const cmOf = (g, m) => {
+    // `?? `, not `||` — someone who deliberately CLEARS the manager on a row means blank, and
+    // auto-fill must not quietly put a name back. Only an unset field falls through.
+    if(m && m.cm != null) return m.cm;
+    const auto = g && g.cms ? [...g.cms] : [];
+    if(auto.length) return auto.join(" + ");
+    return cmList.includes(cmName) ? cmName : "";
+  };
   const ql = q.trim().toLowerCase();
   const passQ = (c)=> !ql || (c.campaignName||"").toLowerCase().includes(ql) || (c.mediaPartner||"").toLowerCase().includes(ql) || (c.platform||"").toLowerCase().includes(ql) || (c.category||"").toLowerCase().includes(ql);
   // Effective status of one campaign line: off (paused) · pending (starts in the future) · ended (flight over) · active.
@@ -15396,7 +15503,12 @@ function OrgMatrixView({ campaigns=[] }) {
       const partner = (c.mediaPartner||"").trim() || "— No partner —";
       const client  = (c.campaignName||"").trim() || "—";
       (out[partner] = out[partner] || {});
-      const g = out[partner][client] = out[partner][client] || { platforms:new Set(), start:null, end:null, impr:0, budget:0, category:"", statuses:new Set(), lines:[] };
+      const g = out[partner][client] = out[partner][client] || { platforms:new Set(), start:null, end:null, impr:0, budget:0, category:"", statuses:new Set(), lines:[], cms:new Set() };
+      // Who runs this? `_cm` is stamped by mergedOrgCampaigns from WHICH FILE the campaign arrived
+      // in — every campaign in a teammate's export is theirs, so attribution needs no hand-typing.
+      // A Set because a client group spans platform lines: normally one manager, but if a client is
+      // genuinely split across two CMs the row should say so rather than silently pick one.
+      if(c._cm) g.cms.add(c._cm);
       g.lines.push(c);   // keep the underlying per-platform campaign objects so a row can expand to its detail
       if(c.platform) g.platforms.add(c.platform);
       const s=(c.startDate||"").slice(0,10), e=(c.endDate||"").slice(0,10);
@@ -15436,7 +15548,7 @@ function OrgMatrixView({ campaigns=[] }) {
         const m = metaOf(noteKey(partner, name));
         const noteStr = m.note || "";
         const catStr = m.category || g.category || "";
-        const cmStr = m.cm || (cmList.includes(cmName)?cmName:"");
+        const cmStr = cmOf(g, m);
         const cells = platforms.map(p=>`<td class="chk">${g.platforms.has(p)?"&#10003;":""}</td>`).join("");
         const catC = CATEGORY_COLORS[catStr] || "#64748b";
         bodyRows += `<tr><td class="nm" style="border-left:3px solid ${sc.c}"><span class="stat" style="color:${sc.c}">${esc(sc.l)}</span>${esc(name)}</td><td>${catStr?`<span style="color:${catC};font-weight:700">${esc(catStr)}</span>`:""}</td><td>${esc(cmStr)}</td>${cells}<td class="r">${fmtMd(g.start)}</td><td class="r">${fmtMd(g.end)}</td><td class="r">${metric==="budget"?"$"+fmtK(g.budget):fmtK(g.impr)}</td><td class="note">${esc(noteStr)}</td></tr>`;
@@ -15474,7 +15586,7 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
           const g = clients[name];
           const m = metaOf(noteKey(partner, name));
           const cat = m.category || g.category || "";
-          const cm  = m.cm || (cmList.includes(cmName)?cmName:"");
+          const cm  = cmOf(g, m);
           const note = (m.note||"").replace(/\r?\n/g," | ");
           const stat = STAT[aggStatus(g.statuses)].l;
           const platCells = platforms.map(p=> g.platforms.has(p)?"Y":"");
@@ -15579,7 +15691,7 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
                           <CatPicker value={metaOf(nk).category ?? (g.category||"")} options={catList} colorOf={catColor} onSelect={(v)=>setMeta(nk,"category",v)} onAdd={addCat} onRemove={removeCat}/>
                         </td>
                         <td style={{...td,padding:"3px 6px",overflow:"visible"}}>
-                          <CmPicker value={metaOf(nk).cm ?? (cmList.includes(cmName)?cmName:"")} options={cmList}
+                          <CmPicker value={cmOf(g, metaOf(nk))} options={cmList}
                             onSelect={(v)=>setMeta(nk,"cm",v)} onAdd={addCm} onRemove={removeCm}/>
                         </td>
                         {platforms.map(p=>(
@@ -15689,10 +15801,107 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
   );
 }
 
+// ══ DIRECTOR — Team roll-up panel ══════════════════════════════════════════════════════════════
+// Loads each CM's exported tracker file (from the shared Drive folder) into the READ-ONLY team
+// store, and shows how fresh each one is. Freshness is the point: the failure mode of a file-based
+// roll-up isn't bad data, it's OLD data that looks current. So every teammate carries a visible
+// age, and anything past ~3 days is called out rather than blending in.
+function TeamRollupPanel({ onChange }) {
+  const _l = _lm;
+  const [team, setTeam] = React.useState(()=>loadTeamData());
+  const [err, setErr] = React.useState("");
+  const [pendingName, setPendingName] = React.useState("");
+  const fileRef = React.useRef(null);
+  const now = Date.now();
+
+  const commit = (next)=>{ setTeam(next); saveTeamData(next); onChange && onChange(next); };
+
+  const pickFile = (cmName)=>{ setErr(""); setPendingName(cmName||""); fileRef.current && fileRef.current.click(); };
+  const onFile = async (e)=>{
+    const f = e.target.files && e.target.files[0]; e.target.value="";
+    if(!f) return;
+    // Name the manager from the box if given, else from the file name, else ask.
+    let who = (pendingName||"").trim();
+    if(!who){
+      const m = f.name.match(/^([A-Za-z][A-Za-z .'-]{1,30}?)[-_ ]*(campaign|tracker|export)/i);
+      who = m ? m[1].trim() : "";
+    }
+    if(!who){ setErr("Type the manager's name first, then choose their file — the file name doesn't say whose it is."); return; }
+    const text = await f.text();
+    const res = ingestTeammateExport(text, who, f.name, f.lastModified);
+    if(!res.ok){ setErr(res.error); return; }
+    setErr(""); setPendingName("");
+    commit({ ...team, [res.record.cm]: res.record });
+  };
+  const drop = (cm)=>{ const n={...team}; delete n[cm]; commit(n); };
+
+  const names = Object.keys(team).sort();
+  const totalCamps = names.reduce((s,n)=>s+(team[n].campaigns||[]).length,0);
+  const stale = names.filter(n=>teamFreshness(team[n], now).tone==="stale");
+
+  const TONE = { fresh:{c:"#22c55e",t:"up to date"}, aging:{c:"#eab308",t:"getting old"}, stale:{c:"#ef4444",t:"too old to trust"} };
+
+  return (
+    <div style={{border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`,borderRadius:10,padding:12,marginBottom:14,
+      background:_l?"#f8fafc":"#0b1628"}}>
+      <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:names.length?10:0}}>
+        <span style={{fontSize:12.5,fontWeight:800,color:_l?"#0f172a":"#e2e8f0"}}>👥 Team roll-up</span>
+        <span style={{fontSize:11,color:_l?"#64748b":"#7a9bbf"}}>
+          {names.length ? `${names.length} manager${names.length!==1?"s":""} · ${totalCamps.toLocaleString()} campaigns · read-only` : "no teammate files loaded"}
+        </span>
+        {stale.length>0 && <span style={{fontSize:10.5,fontWeight:800,color:"#ef4444",background:_l?"#fee2e2":"#3b1418",
+          padding:"2px 7px",borderRadius:999}}>⚠ {stale.length} stale</span>}
+        <span style={{flex:1}}/>
+        <input value={pendingName} onChange={e=>setPendingName(e.target.value)} placeholder="Manager's name"
+          style={{width:150,padding:"5px 8px",fontSize:11.5,borderRadius:6,border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,
+            background:_l?"#fff":"#0e1a2e",color:_l?"#0f172a":"#e2e8f0"}}/>
+        <button onClick={()=>pickFile(pendingName)} style={{padding:"5px 11px",fontSize:11.5,fontWeight:700,borderRadius:6,
+          border:"none",cursor:"pointer",background:_l?"#dbeafe":"#0a2540",color:_l?"#1d4ed8":"#00d9ff"}}>+ Load a tracker file</button>
+        <input ref={fileRef} type="file" accept=".json,application/json" onChange={onFile} style={{display:"none"}}/>
+      </div>
+      {err && <div style={{fontSize:11.5,color:"#ef4444",fontWeight:600,marginBottom:8}}>{err}</div>}
+      {names.length>0 && (
+        <div style={{display:"flex",flexDirection:"column",gap:4}}>
+          {names.map(n=>{
+            const r=team[n], f=teamFreshness(r, now), tone=TONE[f.tone];
+            return (
+              <div key={n} style={{display:"flex",alignItems:"center",gap:9,fontSize:11.5,
+                color:_l?"#334155":"#c7d9ea",padding:"3px 0"}}>
+                <span style={{width:9,height:9,borderRadius:999,background:tone.c,flexShrink:0}}/>
+                <span style={{fontWeight:700,minWidth:120}}>{r.cm}</span>
+                <span style={{color:_l?"#64748b":"#7a9bbf",minWidth:160}}>
+                  {(r.campaigns||[]).length.toLocaleString()} campaigns · {(r.reminders||[]).length.toLocaleString()} reminders
+                </span>
+                <span title={`Their data is from ${fmtDate((r.exportedAt||"").slice(0,10))} — ${tone.t}. You loaded it ${teamFreshness({exportedAt:r.loadedAt}, now).label}.`}
+                  style={{color:tone.c,fontWeight:700,minWidth:92}}>{f.label}</span>
+                <span style={{flex:1}}/>
+                <button onClick={()=>pickFile(r.cm)} title="Load their newest export over this one"
+                  style={{padding:"2px 8px",fontSize:10.5,fontWeight:700,borderRadius:5,border:"none",cursor:"pointer",
+                    background:_l?"#e2e8f0":"#13243d",color:_l?"#475569":"#9fb8b5"}}>↻ Refresh</button>
+                <button onClick={()=>drop(r.cm)} title="Remove this manager's data from your roll-up (does not touch their tracker)"
+                  style={{padding:"2px 7px",fontSize:10.5,fontWeight:700,borderRadius:5,border:"none",cursor:"pointer",
+                    background:"transparent",color:_l?"#94a3b8":"#64748b"}}>✕</button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Reports tab shell — toggles between the director's Org Overview matrix and the per-client Report Builder.
 function ReportsTabWrapper({ campaigns=[], archive=[] }) {
   const [view, setView] = React.useState(()=>{ try{ return localStorage.getItem("reports-view") || "overview"; }catch{ return "overview"; } });
   const setV = (v)=>{ setView(v); try{ localStorage.setItem("reports-view", v); }catch{} };
+  // Director mode is per-person and per-browser: a CM who opens the same URL never sees any of this.
+  const [directorMode] = React.useState(()=>{ try{ return localStorage.getItem(DIRECTOR_MODE_KEY)==="1"; }catch{ return false; } });
+  const [team, setTeam] = React.useState(()=>loadTeamData());
+  const selfName = React.useMemo(()=>{ try{ return localStorage.getItem(DIRECTOR_SELF_KEY) || loadUserName() || "Me"; }catch{ return "Me"; } },[]);
+  // THE roll-up list. Computed for the VIEW only — never saved, never written back to STORAGE_KEY.
+  const orgCampaigns = React.useMemo(
+    ()=> directorMode ? mergedOrgCampaigns(campaigns, selfName, team) : campaigns,
+    [directorMode, campaigns, selfName, team]);
   const _l = _lm;
   const tabBtn = (k,label)=> (
     <button key={k} onClick={()=>setV(k)} style={{padding:"7px 16px",fontSize:12.5,fontWeight:view===k?800:600,border:"none",cursor:"pointer",borderRadius:8,
@@ -15704,7 +15913,10 @@ function ReportsTabWrapper({ campaigns=[], archive=[] }) {
         {tabBtn("overview","📊 Org Overview")}
         {tabBtn("builder","📄 Client Report")}
       </div>
-      {view==="overview" ? <OrgMatrixView campaigns={campaigns}/> : <ReportingDashboard campaigns={campaigns} archive={archive}/>}
+      {/* The roll-up panel sits above Org Overview only — the Client Report builder is a per-client
+          deliverable and has no business pulling in other managers' campaigns. */}
+      {directorMode && view==="overview" && <TeamRollupPanel onChange={setTeam}/>}
+      {view==="overview" ? <OrgMatrixView campaigns={orgCampaigns}/> : <ReportingDashboard campaigns={campaigns} archive={archive}/>}
     </div>
   );
 }
@@ -23557,6 +23769,33 @@ function PrefixPartnerSettings({ partnerPrefixes, setPartnerPrefixes, lightMode 
   );
 }
 
+// Director mode — off for everyone by default, so the CMs share the exact same URL and build and
+// simply never see any of it. Turning it on only unlocks the team roll-up panel in Reports; it does
+// not grant access to anybody's data (that's Google Drive folder permissions, not a checkbox here).
+// Deliberately a plain per-browser flag, NOT a security boundary — the security is that a CM has no
+// access to another CM's backup folder, so the roll-up would come back empty for them anyway.
+function DirectorModeRow({ lightMode=false }) {
+  const [on, setOn] = React.useState(()=>{ try{ return localStorage.getItem(DIRECTOR_MODE_KEY)==="1"; }catch{ return false; } });
+  const [needsReload, setNeedsReload] = React.useState(false);
+  const flip = (v)=>{ setOn(v); try{ localStorage.setItem(DIRECTOR_MODE_KEY, v?"1":"0"); }catch{} setNeedsReload(true); };
+  return (
+    <div style={{marginTop:11,paddingTop:11,borderTop:`1px solid ${lightMode?"#eef2f7":"#13243d"}`}}>
+      <label style={{display:"flex",alignItems:"center",gap:9,cursor:"pointer"}}>
+        <input type="checkbox" checked={on} onChange={e=>flip(e.target.checked)} style={{cursor:"pointer"}}/>
+        <span style={{fontSize:12.5,fontWeight:800,color:lightMode?"#0f172a":"#edf4ff"}}>👥 Director mode</span>
+        <span style={{fontSize:11,color:lightMode?"#64748b":"#7a9bbf"}}>
+          adds the team roll-up to Reports → Org Overview
+        </span>
+        {needsReload && <span style={{fontSize:10.5,fontWeight:800,color:lightMode?"#b45309":"#fbbf24"}}>refresh to apply</span>}
+      </label>
+      <div style={{fontSize:11,color:lightMode?"#64748b":"#7a9bbf",lineHeight:1.5,marginTop:5}}>
+        Load each manager's exported tracker file to see every campaign in one list, with who's running what.
+        Their data is <b>read-only</b> — it's kept separate from your own campaigns and is never written back.
+      </div>
+    </div>
+  );
+}
+
 // "Your name" — the campaign manager whose tracker this is. Self-contained (saves straight to
 // USER_NAME_KEY) so it needs no App-level wiring; personalizes the Home greeting + the Zeus AI identity,
 // and is the per-user identity for the multi-CM rollout. Rep INITIALS (for filtering company-wide files)
@@ -23576,6 +23815,7 @@ function UserNameCard({ lightMode=false }) {
       <div style={{fontSize:11,color:lightMode?"#64748b":"#7a9bbf",lineHeight:1.5}}>
         Whose tracker this is — personalizes the Home greeting and the Zeus AI assistant. Each campaign manager sets their own; nothing is tied to one person. (Your rep initials for filtering company-wide files are set in Quick Check-in.)
       </div>
+      <DirectorModeRow lightMode={lightMode}/>
     </div>
   );
 }
