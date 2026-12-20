@@ -103,6 +103,52 @@ function ingestTeammateExport(raw, cmName, fileName, fileModifiedMs){
   }};
 }
 
+// ══ ASSIGNMENTS — the only part that knows about work that SHOULD exist ════════════════════════
+// A roll-up can only ever show what EXISTS. It can never show what's MISSING — so if a campaign is
+// assigned and never built, no amount of rolling up will surface it; you find out when the client
+// asks why it isn't live. Writing the assignment down is what closes that hole.
+// Austin-side only: assignments live in HIS tracker, and nothing is pushed to anyone.
+const ASSIGNMENTS_KEY = "director-assignments";
+function loadAssignments(){
+  try { const a = JSON.parse(localStorage.getItem(ASSIGNMENTS_KEY) || "[]"); return Array.isArray(a) ? a : []; }
+  catch(e){ return []; }
+}
+function saveAssignments(list){
+  try { localStorage.setItem(ASSIGNMENTS_KEY, JSON.stringify(list||[])); return true; } catch(e){ return false; }
+}
+
+// Has an assigned campaign actually been built, and by the right person?
+// Three outcomes, and the third is the one you'd never otherwise catch:
+//   built     — a matching campaign exists in the assigned manager's tracker
+//   elsewhere — it exists, but in somebody ELSE's tracker (assigned to Nash, built by Adam)
+//   waiting   — nobody has it yet
+// Matching is on the client name, normalised, allowing one to contain the other — "Pearl Hawaii"
+// finds "Pearl Hawaii FCU". Loose enough to avoid a permanent false "waiting", and the cost of a
+// false "built" is only a missing nudge, never wrong data.
+function assignmentStatus(asg, ownCampaigns, ownName, team){
+  const norm = s => String(s||"").toLowerCase().replace(/[^a-z0-9 ]/g," ").replace(/\s+/g," ").trim();
+  const want = norm(asg && asg.client);
+  if(!want) return { state:"waiting", by:null };
+  const hit = list => (list||[]).some(c=>{
+    const n = norm(c.campaignName);
+    return !!n && (n === want || n.includes(want) || want.includes(n));
+  });
+  const holders = [];
+  if(hit(ownCampaigns)) holders.push(ownName || "Me");
+  Object.keys(team||{}).forEach(k=>{ if(hit(team[k] && team[k].campaigns)) holders.push((team[k] && team[k].cm) || k); });
+  if(!holders.length) return { state:"waiting", by:null };
+  const right = holders.find(h => samePerson(h, asg.cm));
+  return right ? { state:"built", by:right } : { state:"elsewhere", by:holders[0] };
+}
+
+// How long an assignment has been waiting. Days, because this is a "has it been picked up?"
+// signal, not an hourly one.
+function assignmentAgeDays(asg, nowMs){
+  const t = asg && asg.assignedAt ? Date.parse(asg.assignedAt) : NaN;
+  if(!isFinite(t)) return null;
+  return Math.floor(((nowMs||Date.now()) - t) / 864e5);
+}
+
 // What needs attention in a teammate's book, computed from their slimmed snapshot.
 // Kept to signals that survive slimming (no per-day history) and that a Director would actually act
 // on: work that's due, flights about to end, and lines that are live but reporting nothing.
@@ -15765,9 +15811,21 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
           🖨 Export PDF
         </button>
       </div>
-      {/* Data-scope note */}
+      {/* Data-scope note — says what you're ACTUALLY looking at. It used to promise a roll-up
+          "once connected"; now that the roll-up exists, a stale caption claiming you're seeing only
+          your own campaigns while the table shows everyone's would be worse than no caption. */}
       <div style={{fontSize:11,color:txtD,marginBottom:10,padding:"7px 11px",background:_lm?"#f8fafc":"#0e1a2e",border:`1px solid ${cardBd}`,borderRadius:8}}>
-        Showing <b style={{color:txtS}}>this tracker's</b> campaigns. Once the parent roll-up is connected, this same view lists <b style={{color:txtS}}>every CM's</b> campaigns across the organization.
+        {(()=>{
+          const cms = [...new Set(rows.map(c=>c._cm).filter(Boolean))];
+          const others = cms.filter(n=>!(rows.find(c=>c._cm===n && !c._cmReadOnly)));
+          // Only point at the roll-up panel if the reader actually HAS one. A CM has no Team
+          // roll-up, so telling them to use it would send them looking for something that isn't there.
+          let isDirector=false; try{ isDirector = localStorage.getItem(DIRECTOR_MODE_KEY)==="1"; }catch(e){}
+          if(!others.length) return isDirector
+            ? <>Showing <b style={{color:txtS}}>this tracker's</b> campaigns. Load your managers' files in <b style={{color:txtS}}>Team roll-up</b> above to see the whole organization here.</>
+            : <>Every campaign in <b style={{color:txtS}}>your</b> tracker, grouped by station — who's running on what, and when each flight ends.</>;
+          return <>Showing <b style={{color:txtS}}>your campaigns plus {others.length} manager{others.length!==1?"s":""}</b> ({others.join(", ")}). Their rows are <b style={{color:txtS}}>read-only</b> — edit anything there in their own tracker, not here.</>;
+        })()}
       </div>
       {/* Matrix */}
       <div style={{border:`1px solid ${cardBd}`,borderRadius:10,overflow:"auto",maxHeight:"72vh",background:bg}}>
@@ -16143,6 +16201,93 @@ function TeamRollupPanel({ onChange }) {
   );
 }
 
+// Assignment list — "I gave Nash this client." Shows whether it's actually been built yet.
+// Sits beside the roll-up because the two answer opposite questions: the roll-up shows what exists,
+// this shows what should.
+function AssignmentsPanel({ ownCampaigns=[], ownName="Me", team={}, cmOptions=[] }) {
+  const _l = _lm;
+  const [list, setList] = React.useState(()=>loadAssignments());
+  const [client, setClient] = React.useState("");
+  const [who, setWho] = React.useState("");
+  const listRef = React.useRef(list);
+  const commit = (next)=>{ listRef.current = next; setList(next); saveAssignments(next); };
+
+  const add = ()=>{
+    const c = client.trim(), w = who.trim();
+    if(c.length<2 || !w) return;
+    commit([...listRef.current, { id:Date.now(), client:c, cm:w, assignedAt:new Date().toISOString() }]);
+    setClient("");   // keep `who` — you usually hand several accounts to the same person at once
+  };
+  const remove = (id)=> commit(listRef.current.filter(a=>a.id!==id));
+
+  const now = Date.now();
+  const rows = list.map(a=>({ a, st:assignmentStatus(a, ownCampaigns, ownName, team), age:assignmentAgeDays(a, now) }))
+    // Waiting longest first — the whole point is that an old unbuilt assignment rises to the top.
+    .sort((x,y)=>{
+      const rank = s => s.state==="waiting" ? 0 : s.state==="elsewhere" ? 1 : 2;
+      return rank(x.st)-rank(y.st) || (y.age||0)-(x.age||0);
+    });
+  const waiting = rows.filter(r=>r.st.state==="waiting").length;
+  const misplaced = rows.filter(r=>r.st.state==="elsewhere").length;
+
+  return (
+    <div style={{border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`,borderRadius:10,padding:12,marginBottom:14,
+      background:_l?"#f8fafc":"#0b1628"}}>
+      <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:rows.length?10:0}}>
+        <span style={{fontSize:12.5,fontWeight:800,color:_l?"#0f172a":"#e2e8f0"}}>📌 Assigned work</span>
+        <span style={{fontSize:11,color:_l?"#64748b":"#7a9bbf"}}>
+          {rows.length
+            ? `${rows.length} assigned · ${waiting ? `${waiting} not built yet` : "all built"}`
+            : "nothing assigned — add a client you've handed to someone"}
+        </span>
+        {misplaced>0 && <span title="Built, but by a different manager than you assigned it to."
+          style={{fontSize:10.5,fontWeight:800,color:_l?"#b45309":"#fbbf24",background:_l?"#fef3c7":"#3a2a08",
+            padding:"2px 7px",borderRadius:999,cursor:"help"}}>⚠ {misplaced} with someone else</span>}
+        <span style={{flex:1}}/>
+        <input value={client} onChange={e=>setClient(e.target.value)}
+          onKeyDown={e=>{ if(e.key==="Enter") add(); }} placeholder="Client / campaign name"
+          style={{width:190,padding:"5px 8px",fontSize:11.5,borderRadius:6,border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,
+            background:_l?"#fff":"#0e1a2e",color:_l?"#0f172a":"#e2e8f0"}}/>
+        <input value={who} onChange={e=>setWho(e.target.value)} list="cm-options"
+          onKeyDown={e=>{ if(e.key==="Enter") add(); }} placeholder="Assign to"
+          style={{width:130,padding:"5px 8px",fontSize:11.5,borderRadius:6,border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,
+            background:_l?"#fff":"#0e1a2e",color:_l?"#0f172a":"#e2e8f0"}}/>
+        <datalist id="cm-options">{cmOptions.map(n=><option key={n} value={n}/>)}</datalist>
+        <button onClick={add} disabled={client.trim().length<2 || !who.trim()}
+          style={{padding:"5px 11px",fontSize:11.5,fontWeight:700,borderRadius:6,border:"none",
+            cursor:(client.trim().length<2||!who.trim())?"default":"pointer",
+            opacity:(client.trim().length<2||!who.trim())?0.5:1,
+            background:_l?"#dbeafe":"#0a2540",color:_l?"#1d4ed8":"#00d9ff"}}>+ Assign</button>
+      </div>
+      {rows.length>0 && (
+        <div style={{display:"flex",flexDirection:"column",gap:4}}>
+          {rows.map(({a,st,age})=>{
+            const tone = st.state==="built" ? {c:"#22c55e",t:"✓ built"}
+                       : st.state==="elsewhere" ? {c:_l?"#b45309":"#fbbf24",t:`⚠ built by ${st.by}`}
+                       : {c: (age!=null && age>=3) ? "#ef4444" : (_l?"#64748b":"#7a9bbf"), t:"not built yet"};
+            return (
+              <div key={a.id} style={{display:"flex",alignItems:"center",gap:9,fontSize:11.5,color:_l?"#334155":"#c7d9ea",padding:"2px 0"}}>
+                <span style={{width:8,height:8,borderRadius:999,background:tone.c,flexShrink:0}}/>
+                <span style={{fontWeight:700,minWidth:190,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}
+                  title={a.client}>{a.client}</span>
+                <span style={{color:_l?"#64748b":"#7a9bbf",minWidth:110}}>→ {a.cm}</span>
+                <span style={{color:tone.c,fontWeight:700,minWidth:150}}>{tone.t}</span>
+                <span style={{color:_l?"#94a3b8":"#64748b"}}>
+                  {age==null ? "" : age===0 ? "assigned today" : `assigned ${age} day${age!==1?"s":""} ago`}
+                </span>
+                <span style={{flex:1}}/>
+                <button onClick={()=>remove(a.id)} title="Remove from the assignment list (doesn't touch any campaign)"
+                  style={{padding:"2px 7px",fontSize:10.5,fontWeight:700,borderRadius:5,border:"none",cursor:"pointer",
+                    background:"transparent",color:_l?"#94a3b8":"#64748b"}}>✕</button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Reports tab shell — toggles between the director's Org Overview matrix and the per-client Report Builder.
 function ReportsTabWrapper({ campaigns=[], archive=[] }) {
   const [view, setView] = React.useState(()=>{ try{ return localStorage.getItem("reports-view") || "overview"; }catch{ return "overview"; } });
@@ -16169,6 +16314,10 @@ function ReportsTabWrapper({ campaigns=[], archive=[] }) {
       {/* The roll-up panel sits above Org Overview only — the Client Report builder is a per-client
           deliverable and has no business pulling in other managers' campaigns. */}
       {directorMode && view==="overview" && <TeamRollupPanel onChange={setTeam}/>}
+      {directorMode && view==="overview" && (
+        <AssignmentsPanel ownCampaigns={campaigns} ownName={selfName} team={team}
+          cmOptions={Object.keys(team).sort()}/>
+      )}
       {view==="overview" ? <OrgMatrixView campaigns={orgCampaigns}/> : <ReportingDashboard campaigns={campaigns} archive={archive}/>}
     </div>
   );
@@ -29894,6 +30043,51 @@ function AppInner() {
             {quickCheckIn?"✓ Quick Check-in":"⚡ Quick Check-in"}
           </button>
           <span style={{fontSize:11,color:lightMode?"#94a3b8":"#3d5a72"}}>{filtered.length} result{filtered.length!==1?"s":""}</span>
+          {/* "Your filters are hiding things" — with one click to undo them.
+              A filter left on from yesterday silently hides campaigns, and the count alone doesn't
+              read as a warning: you conclude the campaign is GONE and go looking for a bug. It has
+              caught us three times in testing (a stale search hid every Wayne State line, and a
+              leftover "Prairieland" left one row on screen out of 139). With several managers using
+              this, that's a dropped ball waiting to happen — so when anything is narrowing the view,
+              say so plainly, say how many are hidden, and offer to clear it all in one go. */}
+          {(()=>{
+            const hidden = campaigns.length - filtered.length;
+            const bits = [];
+            if(search || (searchTerms&&searchTerms.length)) bits.push("search");
+            if(fStatuses && fStatuses.size) bits.push("status");
+            if(fPlatforms && fPlatforms.size) bits.push("platform");
+            if(fMonthly) bits.push("monthly");
+            if(fGoalType && fGoalType!=="all") bits.push("goal type");
+            if(fGoalHit) bits.push("goal hit");
+            if(fCloseToGoal) bits.push("close to goal");
+            if(fExcludeGoalHit) bits.push("exclude goal hit");
+            if(fRecentDays) bits.push("recently updated");
+            if(fStaleDays) bits.push("stale");
+            if(fNote2) bits.push("Note 2");
+            if(fHasData && fHasData!=="all") bits.push("has data");
+            if(fNoRetargeting) bits.push("no retargeting");
+            if(fCreative) bits.push("creative");
+            if(!bits.length || hidden<=0) return null;
+            return (
+              <span style={{display:"inline-flex",alignItems:"center",gap:7,fontSize:11,fontWeight:700,
+                padding:"2px 9px",borderRadius:999,
+                background:lightMode?"#fef3c7":"#3a2a08",color:lightMode?"#b45309":"#fbbf24",
+                border:`1px solid ${lightMode?"#fde68a":"#78501040"}`}}
+                title={`Filters on: ${bits.join(", ")}. ${hidden} campaign${hidden!==1?"s":""} in your tracker are hidden right now — they haven't gone anywhere.`}>
+                ⚠ {hidden} hidden by filters
+                <button onClick={()=>{
+                    setSearch(""); setSearchTerms([]); setFStatuses(new Set()); setFPlatforms(new Set());
+                    setFMonthly(false); setFGoalType("all"); setFGoalHit(false); setFCloseToGoal(false);
+                    setFExcludeGoalHit(false); setFRecentDays(0); setFStaleDays(0); setFNote2(false);
+                    setFHasData("all"); setFNoRetargeting(false); setFCreative(false);
+                  }}
+                  title="Clear every filter and show all campaigns"
+                  style={{border:"none",background:"transparent",cursor:"pointer",padding:0,
+                    fontSize:11,fontWeight:800,textDecoration:"underline",
+                    color:lightMode?"#b45309":"#fbbf24"}}>show all</button>
+              </span>
+            );
+          })()}
         </div>
 
         {/* ── Quick Check-in mode ── */}
