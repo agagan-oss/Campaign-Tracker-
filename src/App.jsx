@@ -103,21 +103,62 @@ function ingestTeammateExport(raw, cmName, fileName, fileModifiedMs){
   }};
 }
 
+// What needs attention in a teammate's book, computed from their slimmed snapshot.
+// Kept to signals that survive slimming (no per-day history) and that a Director would actually act
+// on: work that's due, flights about to end, and lines that are live but reporting nothing.
+// `dismissed` is the tracker's "handled" flag on a reminder — there is no separate done field.
+function teamAttention(rec, todayISO){
+  const camps = (rec && rec.campaigns) || [];
+  const rems  = (rec && rec.reminders) || [];
+  const today = todayISO || new Date().toISOString().slice(0,10);
+  const in7 = new Date(Date.parse(today) + 7*864e5).toISOString().slice(0,10);
+  const live = c => { const s=String(c.status||"").toLowerCase(); return s!=="archived" && s!=="off" && s!=="paused" && s!=="pending"; };
+  const dueReminders = rems.filter(r => r && !r.dismissed && r.date && r.date <= today).length;
+  const endingSoon   = camps.filter(c => live(c) && c.endDate && c.endDate >= today && c.endDate <= in7).length;
+  // "Live but silent" — active, inside its flight, and nothing delivered. The same condition the
+  // Pacing "went dark" overlay flags, which is the one that quietly costs money.
+  const silent = camps.filter(c => live(c) && c.startDate && c.startDate <= today
+    && (!c.endDate || c.endDate >= today)
+    && !(parseFloat(c.impressions)>0) && !(parseFloat(c.spend)>0)).length;
+  return {
+    campaigns: camps.length,
+    active: camps.filter(live).length,
+    dueReminders, endingSoon, silent,
+    total: dueReminders + endingSoon + silent,
+  };
+}
+
+// Are these two labels the same person written differently? "Nash" / "Nash Carter",
+// "Adam R." / "Adam Reyes", "adam r" / "Adam R." all count as the same. Used BOTH to spot a
+// misfiled file and to stop the same manager being stored twice under two spellings.
+function samePerson(x, y){
+  if(!x || !y) return false;
+  const norm = s => String(s).toLowerCase().replace(/[^a-z ]/g," ").replace(/\s+/g," ").trim();
+  const a = norm(x), b = norm(y);
+  if(!a || !b) return false;
+  if(a === b) return true;
+  const aw = a.split(" ").filter(Boolean), bw = b.split(" ").filter(Boolean);
+  if(aw[0] && bw[0] && aw[0] === bw[0]) return true;   // same first name
+  if(a.includes(b) || b.includes(a)) return true;      // one is a prefix/subset of the other
+  return false;
+}
+
 // Does the file's own claim of ownership disagree with the manager it's filed under?
 // Lenient on purpose: only a confident disagreement counts. No claim (older export, or a CM who
-// never set a name) is "can't tell", and loose name forms are treated as the same person —
-// "Nash" vs "Nash Carter", "Adam R." vs "Adam Reyes" — so only a genuinely different person flags.
+// never set a name) is "can't tell" — never a mismatch.
 function ownerMismatch(rec){
   const claim = rec && rec.ownerClaim, filed = rec && rec.cm;
   if(!claim || !filed) return null;
-  const norm = s => String(s).toLowerCase().replace(/[^a-z ]/g," ").replace(/\s+/g," ").trim();
-  const a = norm(claim), b = norm(filed);
-  if(a===b) return null;
-  const aw = a.split(" ").filter(Boolean), bw = b.split(" ").filter(Boolean);
-  // same first name, or either name fully contains the other → same person, differently written
-  if(aw[0] && bw[0] && aw[0]===bw[0]) return null;
-  if(a.includes(b) || b.includes(a)) return null;
-  return { claim, filed };
+  return samePerson(claim, filed) ? null : { claim, filed };
+}
+
+// Is this manager already in the roll-up under a different spelling? Loading "Nash Carter" when
+// "Nash" is already stored would otherwise keep BOTH — and the org view would count that manager's
+// campaigns twice, which is exactly the kind of silent double-count that makes a roll-up untrustworthy.
+function existingKeyForPerson(team, cm){
+  const keys = Object.keys(team||{});
+  if(keys.includes(cm)) return cm;                       // exact match replaces, as before
+  return keys.find(k => samePerson((team[k] && team[k].cm) || k, cm)) || null;
 }
 
 function loadTeamData(){
@@ -276,6 +317,78 @@ if(typeof window!=="undefined"){
     window.addEventListener("pagehide", ()=>{ _flushKvNow(); });
   }catch(e){}
 }
+
+// ══ "A new version is out" — the cost of everyone sharing one URL ══════════════════════════════
+// One shared link means one deploy updates everybody… but only once their browser actually picks it
+// up. Someone can sit on a cached build for days, hit a bug that's already fixed, and report it —
+// and nobody can tell from the outside. So the app checks whether the deployed build is still the
+// one it's running, and says so.
+//
+// It compares the hashed bundle FILENAME from index.html rather than parsing APP_VERSION out of a
+// 2MB bundle: Vite renames assets/index-<hash>.js on every build, so a changed name IS a new build,
+// and the check costs one small request. Silent on localhost (no hashed bundle) and silent when
+// offline — a failed check must never nag.
+function currentBundleName(){
+  try {
+    const me = [...document.querySelectorAll("script[src]")].map(s=>s.getAttribute("src")||"")
+      .find(s=>/\/assets\/index-[^/]+\.js/.test(s));
+    return me ? (me.match(/\/assets\/(index-[^/]+\.js)/)||[])[1] || null : null;
+  } catch(e){ return null; }
+}
+async function deployedBundleName(){
+  try {
+    // Cache-bust AND no-store: without both, the check can be served the very cached copy it's
+    // trying to detect as stale, and would report "up to date" forever.
+    const url = location.pathname.replace(/[^/]*$/, "") + "index.html?v=" + Date.now();
+    const res = await fetch(url, { cache:"no-store" });
+    if(!res.ok) return null;
+    const html = await res.text();
+    return (html.match(/\/assets\/(index-[^"']+\.js)/)||[])[1] || null;
+  } catch(e){ return null; }   // offline / blocked → stay quiet
+}
+
+// ══ DIRECTOR — team folder (one grant, every manager) ══════════════════════════════════════════
+// Each CM backs up to their OWN subfolder, because Drive permissions are what stop CMs reading each
+// other's data. That nests the files, which turns out to HELP rather than hinder:
+//
+//     📁 Recrue Trackers        ← Austin + the reporting director (this is the one grant)
+//        ├── 📁 Nash            ← Nash + Austin + boss
+//        ├── 📁 Adam            ← Adam + Austin + boss
+//        └── 📁 Jordan          ← …
+//
+//   • ONE permission grant on the parent covers everybody — not five.
+//   • A manager who joins later needs no new grant; their folder simply appears.
+//   • The SUBFOLDER NAME says whose file it is, so attribution needs no typing at all.
+// Stored under its own handle key so it can never collide with the user's own backup folder.
+async function idbSetTeamDirHandle(h){ try{ const db=await _backupIdb(); await new Promise((res,rej)=>{ const tx=db.transaction("handles","readwrite"); tx.objectStore("handles").put(h,"teamDir"); tx.oncomplete=res; tx.onerror=()=>rej(tx.error); }); db.close(); }catch(e){ console.error("team dir set",e); } }
+async function idbGetTeamDirHandle(){ try{ const db=await _backupIdb(); const h=await new Promise((res,rej)=>{ const tx=db.transaction("handles","readonly"); const rq=tx.objectStore("handles").get("teamDir"); rq.onsuccess=()=>res(rq.result||null); rq.onerror=()=>rej(rq.error); }); db.close(); return h; }catch(e){ return null; } }
+
+// Walk the granted parent and return ONE file per manager: their newest .json.
+// A backup folder accumulates dated files (that's the point of backups), so picking the newest is
+// essential — otherwise the roll-up silently shows whichever file the OS happened to list first.
+// Read-only throughout: this never writes into anyone's folder.
+async function scanTeamFolder(parent){
+  const found = [];     // { cm, file, lastModified }
+  const skipped = [];   // folders with nothing usable in them — reported, not swallowed
+  for await (const entry of parent.values()){
+    if(entry.kind !== "directory") continue;        // loose files at the top level aren't a manager
+    let newest = null;
+    try {
+      for await (const child of entry.values()){
+        if(child.kind !== "file") continue;
+        if(!/\.json$/i.test(child.name)) continue;
+        const f = await child.getFile();
+        if(!newest || f.lastModified > newest.lastModified) newest = f;
+      }
+    } catch(e){ skipped.push({ cm: entry.name, why: "couldn't be read (permission?)" }); continue; }
+    if(newest) found.push({ cm: entry.name, file: newest, lastModified: newest.lastModified });
+    else skipped.push({ cm: entry.name, why: "no .json backup in it yet" });
+  }
+  // Newest first, so if anything is stale it's obvious at the bottom of the list.
+  found.sort((a,b)=> b.lastModified - a.lastModified);
+  return { found, skipped };
+}
+
 // A durable, OUT-OF-localStorage copy of the whole tracker. IndexedDB is a separate store that survives a
 // localStorage wipe (it survived the user's 2026-07-29 power-loss wipe — the folder handle lived here), so
 // this is the copy that makes data loss recoverable even with NO file backup. Keeps "latest" + dated ones.
@@ -15713,6 +15826,16 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
                           <CatPicker value={metaOf(nk).category ?? (g.category||"")} options={catList} colorOf={catColor} onSelect={(v)=>setMeta(nk,"category",v)} onAdd={addCat} onRemove={removeCat}/>
                         </td>
                         <td style={{...td,padding:"3px 6px",overflow:"visible"}}>
+                          {/* Two managers on one client is worth a second look, not a silent "+".
+                              It can be legitimate (a genuinely shared account) or it can mean the
+                              same client was built twice in two trackers — and those look identical
+                              in a roll-up. Flagged so you check once and move on, rather than never
+                              noticing. Only ever appears from auto-attribution, never when you've
+                              assigned the row yourself. */}
+                          {(g.cms && g.cms.size>1 && !metaOf(nk).cm) && (
+                            <span title={`Two managers show campaigns for this client: ${[...g.cms].join(", ")}. Either it's genuinely shared, or it was set up twice — worth a check. Pick one below to settle it.`}
+                              style={{fontSize:10,fontWeight:800,color:_lm?"#b45309":"#fbbf24",marginRight:5,cursor:"help"}}>⚠</span>
+                          )}
                           <CmPicker value={cmOf(g, metaOf(nk))} options={cmList}
                             onSelect={(v)=>setMeta(nk,"cm",v)} onAdd={addCm} onRemove={removeCm}/>
                         </td>
@@ -15836,7 +15959,13 @@ function TeamRollupPanel({ onChange }) {
   const fileRef = React.useRef(null);
   const now = Date.now();
 
-  const commit = (next)=>{ setTeam(next); saveTeamData(next); onChange && onChange(next); };
+  // A ref mirrors the committed state so several actions in quick succession each build on the last
+  // one. Without it, clicking ✕ on three managers in the same tick has all three compute from the
+  // SAME render's copy, and only the last removal survives — the other two silently come back.
+  const teamRef = React.useRef(team);
+  const commit = (next)=>{ teamRef.current = next; setTeam(next); saveTeamData(next); onChange && onChange(next);
+    // Home's team strip listens for this, so Reports and Home can never show different numbers.
+    try{ window.dispatchEvent(new Event("team-data-changed")); }catch(e){} };
 
   const pickFile = (cmName)=>{ setErr(""); setPendingName(cmName||""); fileRef.current && fileRef.current.click(); };
   const onFile = async (e)=>{
@@ -15858,9 +15987,78 @@ function TeamRollupPanel({ onChange }) {
     const mm = ownerMismatch(res.record);
     setErr(mm ? `⚠ Loaded — but this file says it's ${mm.claim}'s tracker, and you filed it under ${mm.filed}. If that's wrong, remove it and load it again under the right name.` : "");
     setPendingName("");
-    commit({ ...team, [res.record.cm]: res.record });
+    // Replace the same person stored under a different spelling instead of adding a second entry.
+    const base = { ...teamRef.current };
+    const dupe = existingKeyForPerson(base, res.record.cm);
+    if(dupe && dupe !== res.record.cm) delete base[dupe];
+    commit({ ...base, [res.record.cm]: res.record });
   };
-  const drop = (cm)=>{ const n={...team}; delete n[cm]; commit(n); };
+  const drop = (cm)=>{ const n={...teamRef.current}; delete n[cm]; commit(n); };
+
+  // ── Team folder: grant the parent once, then every manager refreshes in one click ──────────
+  const [folderName, setFolderName] = React.useState("");
+  const [scanMsg, setScanMsg] = React.useState("");
+  const [scanning, setScanning] = React.useState(false);
+  React.useEffect(()=>{ let on=true;
+    (async()=>{ const h=await idbGetTeamDirHandle(); if(on && h) setFolderName(h.name||"team folder"); })();
+    return ()=>{ on=false; };
+  },[]);
+
+  // Must run from a real click: requestPermission and showDirectoryPicker both need a user gesture.
+  const connectFolder = async ()=>{
+    setErr(""); setScanMsg("");
+    if(!FSA_SUPPORTED){ setErr("This browser can't read a folder directly — use “+ Load a tracker file” instead, or open the tracker in Chrome or Edge."); return; }
+    try {
+      const h = await window.showDirectoryPicker({mode:"read"});   // read-only: we never write here
+      await idbSetTeamDirHandle(h);
+      setFolderName(h.name||"team folder");
+      await refreshAll(h);
+    } catch(e){ if(e && e.name!=="AbortError") setErr("Couldn't open that folder: "+(e.message||e.name)); }
+  };
+
+  const refreshAll = async (handleIn)=>{
+    setErr(""); setScanMsg(""); setScanning(true);
+    try {
+      const h = handleIn || await idbGetTeamDirHandle();
+      if(!h){ setErr("No team folder connected yet — use “📁 Connect team folder”."); return; }
+      let perm = "denied";
+      try { perm = await h.queryPermission({mode:"read"}); } catch(e){}
+      if(perm !== "granted"){
+        try { perm = await h.requestPermission({mode:"read"}); } catch(e){}
+      }
+      if(perm !== "granted"){ setErr("Permission to read that folder was declined — click “📁 Connect team folder” to grant it again."); return; }
+
+      const { found, skipped } = await scanTeamFolder(h);
+      if(!found.length){
+        setErr(`Nothing to load: ${skipped.length ? skipped.map(s=>s.cm+" — "+s.why).join("; ") : "no manager subfolders in there yet. Each manager needs their own subfolder with their backup in it."}`);
+        return;
+      }
+      // The SUBFOLDER NAME is the manager — no typing, and it can't drift from whose file it is.
+      // Build on the LATEST committed copy, not this render's — a scan runs after awaits.
+      const next = { ...teamRef.current };
+      const mism = [];
+      for(const hit of found){
+        const text = await hit.file.text();
+        const res = ingestTeammateExport(text, hit.cm, hit.file.name, hit.lastModified);
+        if(!res.ok){ skipped.push({ cm: hit.cm, why: res.error }); continue; }
+        const mm = ownerMismatch(res.record);
+        if(mm) mism.push(`${mm.filed}'s folder holds ${mm.claim}'s tracker`);
+        // Folder name wins as the label, and supersedes the same person stored under another
+        // spelling — otherwise a hand-loaded "Nash Carter" and a folder named "Nash" would both
+        // sit in the roll-up and that manager's campaigns would be counted twice.
+        const dupe = existingKeyForPerson(next, res.record.cm);
+        if(dupe && dupe !== res.record.cm) delete next[dupe];
+        next[res.record.cm] = res.record;
+      }
+      commit(next);
+      const parts = [`Loaded ${found.length} manager${found.length!==1?"s":""} from ${h.name}`];
+      if(skipped.length) parts.push(`skipped ${skipped.length} (${skipped.map(s=>s.cm+": "+s.why).join("; ")})`);
+      setScanMsg(parts.join(" · "));
+      if(mism.length) setErr("⚠ "+mism.join("; ")+" — check whose backup is in which folder.");
+    } catch(e){
+      setErr("Couldn't read the team folder: "+(e.message||e.name));
+    } finally { setScanning(false); }
+  };
 
   const names = Object.keys(team).sort();
   const totalCamps = names.reduce((s,n)=>s+(team[n].campaigns||[]).length,0);
@@ -15886,6 +16084,34 @@ function TeamRollupPanel({ onChange }) {
           border:"none",cursor:"pointer",background:_l?"#dbeafe":"#0a2540",color:_l?"#1d4ed8":"#00d9ff"}}>+ Load a tracker file</button>
         <input ref={fileRef} type="file" accept=".json,application/json" onChange={onFile} style={{display:"none"}}/>
       </div>
+      {/* The folder row is the one that scales. Picking files by hand is the fallback for a one-off
+          or a browser without folder access — this is the everyday path: grant the shared Drive
+          folder once, then one click refreshes every manager at the same time. */}
+      <div style={{display:"flex",alignItems:"center",gap:9,flexWrap:"wrap",marginBottom:names.length?9:0,
+        paddingTop:9,borderTop:`1px solid ${_l?"#eef2f7":"#13243d"}`}}>
+        <button onClick={connectFolder} title="Pick the shared Drive folder that holds one subfolder per manager. Read-only — the tracker never writes into it."
+          style={{padding:"5px 11px",fontSize:11.5,fontWeight:700,borderRadius:6,border:"none",cursor:"pointer",
+            background:_l?"#f1f5f9":"#13243d",color:_l?"#475569":"#9fb8b5"}}>
+          📁 {folderName ? "Change team folder" : "Connect team folder"}
+        </button>
+        {folderName && (
+          <button onClick={()=>refreshAll()} disabled={scanning}
+            title="Re-read every manager's newest backup from the shared folder"
+            style={{padding:"5px 11px",fontSize:11.5,fontWeight:700,borderRadius:6,border:"none",
+              cursor:scanning?"default":"pointer",opacity:scanning?0.6:1,
+              background:_l?"#dcfce7":"#002e24",color:_l?"#15803d":"#00e5a0"}}>
+            {scanning ? "⟳ Reading…" : "↻ Refresh everyone"}
+          </button>
+        )}
+        {folderName
+          ? <span style={{fontSize:11,color:_l?"#64748b":"#7a9bbf"}}>
+              reading <b>{folderName}</b> — one subfolder per manager, newest backup in each
+            </span>
+          : <span style={{fontSize:11,color:_l?"#94a3b8":"#64748b"}}>
+              …or connect the shared Drive folder once and refresh everyone in one click
+            </span>}
+      </div>
+      {scanMsg && <div style={{fontSize:11.5,color:_l?"#15803d":"#00e5a0",fontWeight:600,marginBottom:8}}>✓ {scanMsg}</div>}
       {err && <div style={{fontSize:11.5,color:"#ef4444",fontWeight:600,marginBottom:8}}>{err}</div>}
       {names.length>0 && (
         <div style={{display:"flex",flexDirection:"column",gap:4}}>
@@ -23830,7 +24056,10 @@ function DirectorModeRow({ lightMode=false }) {
 function UserNameCard({ lightMode=false }) {
   const [name, setName]   = React.useState(()=>loadUserName());
   const [saved, setSaved] = React.useState(false);
-  const save = (v) => { setName(v); try{ localStorage.setItem(USER_NAME_KEY, v.trim()); }catch{} setSaved(true); setTimeout(()=>setSaved(false), 1200); };
+  const save = (v) => { setName(v); try{ localStorage.setItem(USER_NAME_KEY, v.trim()); }catch{}
+    // Tell the header chip, which otherwise keeps showing the old name until a reload.
+    try{ window.dispatchEvent(new Event("tracker-user-renamed")); }catch(e){}
+    setSaved(true); setTimeout(()=>setSaved(false), 1200); };
   return (
     <div style={{background:lightMode?"#ffffff":"#0c1625",border:`1px solid ${lightMode?"#e2e8f0":"#1e293b"}`,borderRadius:10,padding:"14px 16px",marginBottom:14}}>
       <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:6}}>
@@ -25328,6 +25557,67 @@ function IODraftReviewModal({ drafts, meta, lightMode, existingPartners, onAppro
   );
 }
 
+// Director-only Home strip: one line per manager, what needs attention, how stale their file is.
+// Renders NOTHING unless Director mode is on AND teammate files are loaded — a CM who ticks the
+// Director box out of curiosity sees no empty scaffolding, and neither does a Director before
+// they've connected the folder.
+function TeamAttentionStrip({ lightMode=false }) {
+  const [team, setTeam] = React.useState(()=>loadTeamData());
+  const on = React.useMemo(()=>{ try{ return localStorage.getItem(DIRECTOR_MODE_KEY)==="1"; }catch(e){ return false; } },[]);
+  // Re-read when the roll-up panel changes things, so Home and Reports can't disagree.
+  React.useEffect(()=>{
+    const h=()=>setTeam(loadTeamData());
+    window.addEventListener("team-data-changed", h);
+    return ()=>window.removeEventListener("team-data-changed", h);
+  },[]);
+  const names = Object.keys(team||{}).sort();
+  if(!on || !names.length) return null;
+
+  const today = new Date().toISOString().slice(0,10);
+  const now = Date.now();
+  const rows = names.map(n=>({ cm:team[n].cm||n, a:teamAttention(team[n], today), f:teamFreshness(team[n], now) }));
+  const needing = rows.filter(r=>r.a.total>0).length;
+  const stale = rows.filter(r=>r.f.tone==="stale").length;
+  const TONE = { fresh:"#22c55e", aging:"#eab308", stale:"#ef4444" };
+
+  return (
+    <div style={{border:`1px solid ${lightMode?"#e2e8f0":"#1e3a5f"}`,borderRadius:11,padding:"11px 13px",marginBottom:16,
+      background:lightMode?"#f8fafc":"#0b1628"}}>
+      <div style={{display:"flex",alignItems:"center",gap:9,flexWrap:"wrap",marginBottom:8}}>
+        <span style={{fontSize:12.5,fontWeight:800,color:lightMode?"#0f172a":"#edf4ff"}}>👥 Your team</span>
+        <span style={{fontSize:11,color:lightMode?"#64748b":"#7a9bbf"}}>
+          {rows.length} manager{rows.length!==1?"s":""} ·{" "}
+          {needing ? `${needing} need${needing===1?"s":""} a look` : "nothing flagged"}
+        </span>
+        {stale>0 && <span title="Their last backup is 3+ days old — these numbers may not reflect what's actually running."
+          style={{fontSize:10.5,fontWeight:800,color:"#ef4444",background:lightMode?"#fee2e2":"#3b1418",padding:"2px 7px",borderRadius:999,cursor:"help"}}>
+          ⚠ {stale} stale</span>}
+      </div>
+      <div style={{display:"flex",flexDirection:"column",gap:3}}>
+        {rows.map(r=>(
+          <div key={r.cm} style={{display:"flex",alignItems:"center",gap:9,fontSize:11.5,color:lightMode?"#334155":"#c7d9ea"}}>
+            <span style={{width:8,height:8,borderRadius:999,background:TONE[r.f.tone],flexShrink:0}}/>
+            <span style={{fontWeight:700,minWidth:118}}>{r.cm}</span>
+            <span style={{color:lightMode?"#64748b":"#7a9bbf",minWidth:96,fontVariantNumeric:"tabular-nums"}}>
+              {r.a.active.toLocaleString()} live
+            </span>
+            {r.a.dueReminders>0 && <span title={`${r.a.dueReminders} reminder${r.a.dueReminders!==1?"s":""} due today or overdue in ${r.cm}'s tracker`}
+              style={{fontWeight:700,color:lightMode?"#b45309":"#fbbf24",cursor:"help"}}>🔔 {r.a.dueReminders} due</span>}
+            {r.a.silent>0 && <span title={`${r.a.silent} campaign${r.a.silent!==1?"s":""} inside its flight with no impressions or spend recorded`}
+              style={{fontWeight:700,color:"#ef4444",cursor:"help"}}>🌑 {r.a.silent} not delivering</span>}
+            {r.a.endingSoon>0 && <span title={`${r.a.endingSoon} flight${r.a.endingSoon!==1?"s":""} ending within 7 days`}
+              style={{fontWeight:700,color:lightMode?"#0891b2":"#00d9ff",cursor:"help"}}>🏁 {r.a.endingSoon} ending</span>}
+            {r.a.total===0 && <span style={{color:lightMode?"#94a3b8":"#64748b"}}>clear</span>}
+            <span style={{flex:1}}/>
+            <span title={`Their last backup. ${r.f.tone==="stale"?"Too old to make calls on — ask them to open their tracker.":""}`}
+              style={{color:TONE[r.f.tone],fontWeight:700,cursor:"help"}}>{r.f.label}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // ─── Home / "My Day" overview ────────────────────────────────────────────────
 // The landing screen: one glance that pulls together signals otherwise scattered across Pacing,
 // Revenue, Reminders and the email inbox — plus a slot the AI morning-brief agent writes into.
@@ -25729,6 +26019,11 @@ function HomeDashboard({ campaigns, monthPnl=null, archive=[], reminders, activi
           {tzShort && <span style={{fontSize:11, fontWeight:700, color:_lm?"#94a3b8":"#4d6e8a", marginLeft:6}}>{tzShort}</span>}
         </div>
       </div>
+      {/* Team strip — Director only, and only once teammate files are actually loaded, so it can
+          never show up as an empty box for a CM. NOT the My Day / Team toggle that was removed:
+          this adds to your own day rather than replacing it, because you still run ~100 campaigns
+          yourself. Numbers only — the detail lives in Reports → Org Overview. */}
+      <TeamAttentionStrip lightMode={_lm}/>
 
       {/* ── Quick setup (first-run) — only shows the essentials that aren't set yet ── */}
       {!setupDismissed && (()=>{
@@ -28025,6 +28320,38 @@ function AppInner() {
     } catch(e){}
   }, []);
   const dismissFirstRun = ()=>{ try{ localStorage.setItem("first-run-asked","1"); }catch(e){} setShowFirstRun(false); };
+  // Whose tracker + whether they're the Director — read as state so the header updates the moment
+  // the first-run card is answered, instead of waiting for a reload.
+  const [whoseTracker, setWhoseTracker] = useState(()=>{ try{ return loadUserName(); }catch(e){ return ""; } });
+  const [directorRole] = useState(()=>{ try{ return localStorage.getItem(DIRECTOR_MODE_KEY)==="1"; }catch(e){ return false; } });
+  useEffect(()=>{ if(!showFirstRun){ try{ setWhoseTracker(loadUserName()); }catch(e){} } }, [showFirstRun]);
+  // New-build check: on mount, when the tab is refocused, and hourly. Only ever shows a banner —
+  // never reloads on its own, because a surprise reload mid-edit would lose what you were typing.
+  const [newBuild, setNewBuild] = useState(false);
+  useEffect(()=>{
+    const mine = currentBundleName();
+    if(!mine) return;                       // localhost dev harness — nothing to compare
+    let on = true;
+    const check = async ()=>{
+      if(!on || document.hidden) return;
+      const live = await deployedBundleName();
+      if(on && live && live !== mine) setNewBuild(true);
+    };
+    check();
+    const iv = setInterval(check, 60*60*1000);
+    window.addEventListener("focus", check);
+    return ()=>{ on=false; clearInterval(iv); window.removeEventListener("focus", check); };
+  }, []);
+
+  // Config → Your name saves straight to storage with no App-level wiring, so it announces itself
+  // and the header chip follows immediately. Without this you'd rename yourself and the header
+  // would keep showing the old name until a reload — exactly the kind of small lie that makes
+  // people stop trusting what's on screen.
+  useEffect(()=>{
+    const onRename = ()=>{ try{ setWhoseTracker(loadUserName()); }catch(e){} };
+    window.addEventListener("tracker-user-renamed", onRename);
+    return ()=> window.removeEventListener("tracker-user-renamed", onRename);
+  }, []);
   const saveFirstRun = ()=>{
     const v = firstRunName.trim();
     if(v.length<2) return;
@@ -28308,6 +28635,19 @@ function AppInner() {
         <div style={{maxWidth:1920,margin:"0 auto",display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:10}}>
           <div style={{display:"flex",alignItems:"center",gap:10}}>
             <span onClick={()=>{window.scrollTo({top:0,behavior:"smooth"});setTimeout(()=>{if(window.scrollY>0)window.scrollTo(0,0);},500);}} title="Back to top" style={{fontSize:17,fontWeight:800,color:"#00c896",letterSpacing:"-0.03em",cursor:"pointer"}}>Campaign Tracker</span>
+            {/* Whose tracker this is. Cosmetic when one person had their own link; on a shared team
+                URL it's the first thing you want to see — everyone opens the SAME address, so the
+                name is the only on-screen proof you're looking at your own book and not someone
+                else's. Also stops a screen-share leaving anyone guessing whose numbers are up.
+                Hidden until a name is set, so it never shows an empty chip. */}
+            {whoseTracker && (
+              <span title={`You're in ${whoseTracker}'s tracker. Everyone on the team opens the same link, but each person's campaigns, reminders and Home live only on their own computer. Change the name in Config → Your name.`}
+                style={{fontSize:11,padding:"2px 9px",borderRadius:999,fontWeight:700,cursor:"default",
+                  background:lightMode?"#eef2f7":"#13243d",color:lightMode?"#475569":"#9fb8b5",
+                  border:`1px solid ${lightMode?"#e2e8f0":"#1e3a5f"}`}}>
+                {whoseTracker}{directorRole ? " · Director" : ""}
+              </span>
+            )}
             <span style={{fontSize:11,padding:"2px 7px",borderRadius:4,background:saved?(lightMode?"#dcfce7":"#00200f"):"transparent",color:saved?"#00c896":"transparent",border:saved?"1px solid #00c89640":"1px solid transparent",transition:"all .3s",fontWeight:600}}>✓ Saved</span>
             {SHOW_SYNC_BADGES && <>
             {metaSyncStatus==="syncing" && <span style={{fontSize:11,padding:"2px 8px",borderRadius:4,background:lightMode?"#dbeafe":"#0e1a2e",border:`1px solid ${lightMode?"#93c5fd":"#3b82f640"}`,color:lightMode?"#1d4ed8":"#60a5fa",fontWeight:600}}>⟳ Syncing Meta…</span>}
@@ -30105,6 +30445,27 @@ function AppInner() {
         setTimeout(()=>{ const el=document.getElementById(`campaign-row-${campId}`); if(el) el.scrollIntoView({behavior:"smooth",block:"center"}); },300);
       }}/>}
       {renewTarget && <RenewModal campaign={renewTarget} allCampaigns={campaigns} onRenew={handleRenew} onExtend={handleExtend} onClose={()=>setRenewTarget(null)}/>}
+      {/* ── A newer build is deployed ─────────────────────────────────────────────────────────
+          Deliberately a dismissible strip, not a modal and never an automatic reload: the whole
+          point is that you refresh when it suits you, not mid-sentence. Saves flush on a debounce,
+          so refreshing is safe — but that's your call to make, not the app's. */}
+      {newBuild && (
+        <div style={{position:"fixed",bottom:16,left:"50%",transform:"translateX(-50%)",zIndex:100002,
+          display:"flex",alignItems:"center",gap:12,padding:"10px 14px",borderRadius:10,
+          background:lightMode?"#ffffff":"#0c1625",border:`1px solid ${lightMode?"#bfdbfe":"#1e3a5f"}`,
+          boxShadow:"0 10px 34px #0008"}}>
+          <span style={{fontSize:12.5,fontWeight:700,color:lightMode?"#0f172a":"#edf4ff"}}>
+            ✨ A newer version of the tracker is live
+          </span>
+          <button onClick={()=>{ try{ _flushKvNow(); }catch(e){} setTimeout(()=>location.reload(), 150); }}
+            title="Saves first, then reloads"
+            style={{padding:"5px 12px",fontSize:11.5,fontWeight:800,borderRadius:7,border:"none",cursor:"pointer",
+              background:lightMode?"#00e19e":"#002e24",color:lightMode?"#06222b":"#00e5a0"}}>Refresh now</button>
+          <button onClick={()=>setNewBuild(false)}
+            style={{padding:"5px 9px",fontSize:11.5,fontWeight:600,borderRadius:7,border:"none",cursor:"pointer",
+              background:"transparent",color:lightMode?"#94a3b8":"#64748b"}}>Later</button>
+        </div>
+      )}
       {/* ── First run — ask who this is, once ──────────────────────────────────────────────────
           Until the rollout, "Your name" was a nice-to-have buried in Config: it only flavoured the
           Home greeting. With several managers sharing one URL it becomes load-bearing — it's how
