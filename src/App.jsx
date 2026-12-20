@@ -26460,8 +26460,13 @@ function TeamAttentionStrip({ lightMode=false }) {
               style={{fontWeight:700,color:lightMode?"#0891b2":"#00d9ff",cursor:"help"}}>🏁 {r.a.endingSoon} ending</span>}
             {r.a.total===0 && <span style={{color:lightMode?"#94a3b8":"#64748b"}}>clear</span>}
             <span style={{flex:1}}/>
-            <span title={`Their last backup. ${r.f.tone==="stale"?"Too old to make calls on — ask them to open their tracker.":""}`}
-              style={{color:TONE[r.f.tone],fontWeight:700,cursor:"help"}}>{r.f.label}</span>
+            {/* A bare date reads as information; "⚠ 4 days ago" reads as something to act on. Same
+                value, but a stalled backup has to survive a glance down a list of five managers. */}
+            <span title={r.f.tone==="stale"
+                ? `Their last backup was ${r.f.label} — either they haven't opened their tracker, or their backup has stopped. Everything above is from that snapshot, so don't make calls on it until they've refreshed.`
+                : `Their last backup.`}
+              style={{color:TONE[r.f.tone],fontWeight:700,cursor:"help"}}>
+              {r.f.tone==="stale" && "⚠ "}{r.f.label}</span>
           </div>
         ))}
       </div>
@@ -28334,6 +28339,22 @@ function AppInner() {
   // failing. localStorage is UTF-16 (~2 bytes/char); ~2.6M chars is the practical danger line, so this is
   // the fraction of that. Recomputed when the big data changes.
   const [storagePct, setStoragePct] = useState(0);
+  // The percentage gauge answers "am I running out of room?" — which, on IndexedDB with GBs of quota,
+  // is never the thing that actually loses data. Two other conditions do, and neither moves the gauge:
+  // the browser evicting a non-persistent origin under disk pressure, and a backup that quietly
+  // stopped. Measure those alongside, so Config can state them instead of leaving them inferred.
+  const [storageHealth, setStorageHealth] = useState(null); // {persisted, usageMB, quotaGB}
+  useEffect(()=>{ let on=true; (async()=>{
+    try{
+      const persisted = (navigator.storage && navigator.storage.persisted) ? await navigator.storage.persisted() : null;
+      let usageMB=null, quotaGB=null;
+      if(navigator.storage && navigator.storage.estimate){
+        const e = await navigator.storage.estimate();
+        if(e && e.quota){ usageMB = (e.usage||0)/1048576; quotaGB = e.quota/1073741824; }
+      }
+      if(on) setStorageHealth({ persisted, usageMB, quotaGB });
+    }catch(e){}
+  })(); return ()=>{ on=false; }; },[campaigns, archive]);
   useEffect(()=>{ let on=true; (async()=>{
     // On IndexedDB the ~5MB localStorage cap is gone — measure real browser quota usage (usually GBs of
     // headroom), so the gauge sits near empty and the pre-cap warning stays quiet. Fall back to the old
@@ -30047,6 +30068,47 @@ function AppInner() {
                       {cfg.folderName && (backupPerm==="prompt"||backupPerm==="denied") && <span style={{color:"#f59e0b",fontWeight:700}}> · ⚠ needs reconnect</span>}
                     </div>
                   )}
+                  {/* Three facts the percentage gauge can't give you, in the order they can bite.
+                      A backup that stopped is the likeliest failure and the only one you can fix. */}
+                  {(()=>{
+                    const h = storageHealth;
+                    const last = cfg.lastBackupAt || 0;
+                    const hrs = last ? (Date.now()-last)/3600000 : null;
+                    const backupBad = !last || hrs > 48;
+                    const backupTxt = !last ? "never" :
+                      hrs < 1 ? "just now" :
+                      hrs < 24 ? `${Math.round(hrs)}h ago` :
+                      `${Math.round(hrs/24)} day${Math.round(hrs/24)===1?"":"s"} ago`;
+                    // persisted===false is a real risk but a soft one: Chrome grants persistence on
+                    // engagement, so a tracker in daily use usually earns it on its own. Say what it is
+                    // and what protects you, rather than alarming about something you can't click to fix.
+                    const evictable = h && h.persisted === false;
+                    const bad = backupBad || !_idbAvailable;
+                    const C = bad ? "#f59e0b" : (lightMode?"#059669":"#00e5a0");
+                    return (
+                      <div style={{fontSize:11,marginTop:8,padding:"7px 10px",borderRadius:7,lineHeight:1.65,
+                        background:lightMode?(bad?"#fffbeb":"#f0fdf4"):(bad?"#1a1200":"#06201a"),
+                        border:`1px solid ${bad?"#f59e0b55":(lightMode?"#bbf7d0":"#00e5a033")}`}}>
+                        <div style={{fontWeight:800,color:C,marginBottom:2}}>
+                          {bad?"⚠":"✓"} Data safety
+                        </div>
+                        <div style={{color:lightMode?"#334155":"#c7d9ea"}}>
+                          Last backup <b style={{color:backupBad?"#f59e0b":"inherit"}}>{backupTxt}</b>
+                          {backupBad && <span style={{color:"#f59e0b"}}> — run one now</span>}
+                          {h && h.usageMB!=null && <> · using <b>{h.usageMB<1?"<1":Math.round(h.usageMB)} MB</b> of {h.quotaGB>=1?`${h.quotaGB.toFixed(1)} GB`:`${Math.round(h.quotaGB*1024)} MB`} available</>}
+                        </div>
+                        <div style={{color:lightMode?"#64748b":"#7a9bbf",marginTop:2}}>
+                          {!_idbAvailable
+                            ? "⚠ Running on the old 5 MB store — space is tight and a backup matters more than usual."
+                            : evictable
+                              ? "This browser hasn't marked the tracker's data as protected yet, so it could be cleared if the disk fills up. Your daily backup is what covers that — nothing to fix here."
+                              : h && h.persisted
+                                ? "Browser has marked this data protected — it won't be cleared automatically."
+                                : "Storage room is not a concern at this size."}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })()}
