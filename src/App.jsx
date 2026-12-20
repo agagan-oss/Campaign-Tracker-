@@ -285,7 +285,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/20/2026e";
+const APP_VERSION = "12/20/2026f";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -14271,13 +14271,10 @@ function ClearLineModal({ target, fromCampaign, lightMode, onCancel, onConfirm }
 function ReassignLineModal({ target, campaigns, lightMode, onCancel, onConfirm }) {
   const [search, setSearch] = useState("");
   const _lm = lightMode;
-  const SOURCE_PLATFORMS = {
-    metaSnapshots:   ["FB","FBV","IG"],
-    ttdSnapshots:    ["TD","TDV","TDA","TDBP","CTV","OTT","OTTD","GCTV","PCTV","AECTV"], // TradeDesk CTV (+ Blended Premium TDBP) + Madhive (shares this snapshot slot)
-    dspSnapshots:    ["DSP"],
-    googleSnapshots: ["SEM","YT"],
-    snapSnapshots:   ["SP","TT"],
-  };
+  // Same derived map the pollution check uses — this was a third hand-kept copy, and it had drifted
+  // the other way (it carried TDBP but not the streaming-CTV codes), so a Netflix/Hulu line couldn't
+  // be reassigned to a sibling. One source now feeds all three.
+  const SOURCE_PLATFORMS = SNAPSHOT_PLATFORMS;
   const allowedPlatforms = SOURCE_PLATFORMS[target.snapField] || [];
   const fromCamp = campaigns.find(c => c.id === target.fromCampaignId);
 
@@ -14554,21 +14551,28 @@ function freshCampaignCopy(c) {
 // Which platforms can legitimately produce each snapshot store. A snapshot on ANY other platform is
 // inherited pollution — the fingerprint of the old duplicate bug that copied delivery data onto a copy
 // whose tactic was then changed (e.g. an FB copy retasked to YT keeps FB's metaSnapshots/breakdown).
-const SNAPSHOT_PLATFORMS = {
-  metaSnapshots:   ["FB","FBV","IG"],
-  // ttdSnapshots is the SHARED slot for everything that rides The Trade Desk's snapshot store: TradeDesk's
-  // own tactics, the streaming-CTV codes that group under Trade Desk (NFLX/HULU/DSNY/AMZN/PCOK), AND Madhive
-  // (GCTV/PCTV/AECTV), which reuse this slot (they never collide with TradeDesk campaigns). This list MUST
-  // stay in sync with PLATFORM_SNAPSHOT_FIELD (~line 707) and the ReassignLineModal map — omitting Madhive
-  // here made cleanInheritedDelivery treat a Madhive campaign's legit ttdSnapshots as pollution and WIPE all
-  // its QCI/manual metrics on every load (impressions/spend/lastQci*), so Madhive data never persisted.
-  ttdSnapshots:    ["TD","TDV","TDA","CTV","OTT","OTTD","NFLX","HULU","DSNY","AMZN","PCOK","GCTV","PCTV","AECTV"],
-  dspSnapshots:    ["DSP"],
-  googleSnapshots: ["SEM","YT"],
-  // snapSnapshots is shared by Snapchat (SP) and TikTok (TT) — their campaigns never collide on one id,
-  // so TikTok's ad-level per-creative breakdown rides this slot and surfaces in the same Pacing viewer.
-  snapSnapshots:   ["SP","TT"],
-};
+//
+// DERIVED from PLATFORM_SNAPSHOT_FIELD, never written by hand. This was a hand-kept duplicate of that
+// map and the two drifted twice, each time silently destroying data: first when Madhive (GCTV/PCTV/
+// AECTV) was missing here, and again when TDBP (Trade Desk Blended Premium) was added everywhere EXCEPT
+// here. A platform that can WRITE a snapshot but isn't listed as allowed to OWN one is the worst
+// possible combination — cleanInheritedDelivery reads its perfectly legitimate snapshot as pollution,
+// deletes it, finds no "legit" snapshot left for the tactic, and therefore wipes every flat metric
+// too. QCI data lands, looks right, and is gone on the next load. Inverting the one map makes the
+// two physically incapable of disagreeing, so adding a platform in one place is now enough.
+const SNAPSHOT_PLATFORMS = (() => {
+  const out = {};
+  for (const plat in PLATFORM_SNAPSHOT_FIELD) {
+    const field = PLATFORM_SNAPSHOT_FIELD[plat];
+    (out[field] = out[field] || []).push(plat);
+  }
+  // Streaming-CTV codes group under Trade Desk and ride its snapshot slot; they predate
+  // PLATFORM_SNAPSHOT_FIELD carrying them, so keep them allowed here until they're added there too.
+  ["NFLX","HULU","DSNY","AMZN","PCOK"].forEach(p => {
+    if (!out.ttdSnapshots.includes(p)) out.ttdSnapshots.push(p);
+  });
+  return out;
+})();
 const CREATIVE_REPORT_PLATFORMS = ["FB","FBV","IG","SP"];
 // One-time cleanup: strip delivery data that provably belongs to a DIFFERENT platform than the campaign's
 // own. Returns a cleaned copy if anything was wrong, else null (unchanged). If the ONLY delivery data was
