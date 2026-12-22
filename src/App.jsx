@@ -292,7 +292,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/22/2026d";
+const APP_VERSION = "12/22/2026e";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -15911,8 +15911,13 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
         // On a lone tracker there is nothing to disclaim — every row is yours and the table says so.
         // The note earns its space only when it tells you something the table cannot: that somebody
         // else's data is mixed in and read-only, or that a roll-up exists and is empty.
+        // Someone in reporting runs nothing themselves, so "your campaigns plus N managers" would
+        // claim campaigns they don't have. Say what the table actually holds.
+        const ownHere = rows.some(c=>!c._cmReadOnly);
         const note = others.length
-          ? <>Showing <b style={{color:txtS}}>your campaigns plus {others.length} manager{others.length!==1?"s":""}</b> ({others.join(", ")}). Their rows are <b style={{color:txtS}}>read-only</b> — edit anything there in their own tracker, not here.</>
+          ? (ownHere
+              ? <>Showing <b style={{color:txtS}}>your campaigns plus {others.length} manager{others.length!==1?"s":""}</b> ({others.join(", ")}). Their rows are <b style={{color:txtS}}>read-only</b> — edit anything there in their own tracker, not here.</>
+              : <>Showing <b style={{color:txtS}}>{others.length} manager{others.length!==1?"s":""}</b> ({others.join(", ")}), <b style={{color:txtS}}>read-only</b> — this is everyone's work, not your own tracker. Edit anything here in that manager's tracker.</>)
           : (isDirector
               ? <>Showing <b style={{color:txtS}}>this tracker's</b> campaigns. Load your managers' files in <b style={{color:txtS}}>Team roll-up</b> above to see the whole organization here.</>
               : null);
@@ -26498,7 +26503,31 @@ function HomeDashboard({ campaigns, monthPnl=null, archive=[], reminders, activi
   const brief = loadMorningBrief();
   const briefFresh = brief && brief.text && brief.ts && (Date.now()-brief.ts) < 36*3600*1000;
   const fallbackBrief = (()=>{
-    if(running.length===0) return "No campaigns are running right now. Add a campaign or activate one to start tracking pacing and revenue.";
+    if(running.length===0){
+      // A reporting/leadership viewer runs no campaigns of their own on purpose — telling them to
+      // "add a campaign" is advice for the wrong person while their managers' books sit right above.
+      // Brief the team instead, and only fall back to the add-a-campaign line for a genuinely empty
+      // tracker with nothing loaded.
+      const td = loadTeamData();
+      const mgrs = Object.keys(td||{});
+      if(mgrs.length){
+        const todayISO = new Date().toISOString().slice(0,10);
+        let live=0, ending=0, stalest=0;
+        mgrs.forEach(m=>{
+          const a = teamAttention(td[m], todayISO);
+          live += a.active; ending += a.endingSoon;
+          const ts = Date.parse(td[m] && td[m].exportedAt || "") || 0;
+          if(ts && (!stalest || ts < stalest)) stalest = ts;
+        });
+        const bits = [`${mgrs.length} manager${mgrs.length!==1?"s":""} loaded, running ${live} campaign${live!==1?"s":""} between them.`];
+        if(ending) bits.push(`${ending} flight${ending!==1?"s":""} end${ending===1?"s":""} within 7 days.`);
+        const ageH = stalest ? Math.round((Date.now()-stalest)/36e5) : 0;
+        if(ageH >= 36) bits.push(`The oldest file is ${ageH<48?ageH+"h":Math.round(ageH/24)+" days"} old — refresh the team folder for current numbers.`);
+        bits.push("Open Reports → Org Overview for the full picture.");
+        return bits.join(" ");
+      }
+      return "No campaigns are running right now. Add a campaign or activate one to start tracking pacing and revenue.";
+    }
     const bits = [];
     if(portfolioScore!=null) bits.push(`Portfolio health is ${portfolioScore}/100 (${portfolioBand.grade} · ${portfolioBand.label}).`);
     bits.push(`You have ${running.length} campaign${running.length!==1?"s":""} running.`);
@@ -26561,9 +26590,13 @@ function HomeDashboard({ campaigns, monthPnl=null, archive=[], reminders, activi
         const bcfg = (()=>{ try{ return JSON.parse(localStorage.getItem(BACKUP_CFG_KEY)||"{}"); }catch{ return {}; } })();
         const hasBackup = !!(bcfg.enabled && (bcfg.folderName || bcfg.method==="download"));
         const steps = [];
+        // Someone viewing the org roll-up with no campaigns of their own (reporting, leadership) has
+        // nothing to filter and nothing to back up. Nagging them to do both reads as a broken setup
+        // rather than a finished one, so those two steps only apply to a person who runs campaigns.
+        const runsCampaigns = campaigns.length > 0 || archive.length > 0;
         if(!hasName)     steps.push({ label:"Add your name",        desc:"personalizes your tracker + Zeus",                     btn:"Set name",     act:()=>onNavigate("config") });
-        if(!hasInitials) steps.push({ label:"Set your rep initials", desc:"filters company-wide files to just your campaigns",     btn:"Set initials", act:()=>onStartCheckIn() });
-        if(!hasBackup)   steps.push({ label:"Turn on auto-backup",   desc:"save a copy to a folder or Google Drive so you never lose data", btn:"Set up", act:()=>onNavigate("config") });
+        if(!hasInitials && runsCampaigns) steps.push({ label:"Set your rep initials", desc:"filters company-wide files to just your campaigns",     btn:"Set initials", act:()=>onStartCheckIn() });
+        if(!hasBackup && runsCampaigns)   steps.push({ label:"Turn on auto-backup",   desc:"save a copy to a folder or Google Drive so you never lose data", btn:"Set up", act:()=>onNavigate("config") });
         if(!steps.length) return null;
         return (
           <div style={{background:_lm?"#eff6ff":"#0a1f33", border:`1px solid ${_lm?"#bfdbfe":"#1e466e"}`, borderRadius:12, padding:"12px 16px", marginBottom:16}}>
