@@ -111,42 +111,6 @@ function ingestTeammateExport(raw, cmName, fileName, fileModifiedMs){
 }
 
 // ══ ASSIGNMENTS — the only part that knows about work that SHOULD exist ════════════════════════
-// A roll-up can only ever show what EXISTS. It can never show what's MISSING — so if a campaign is
-// assigned and never built, no amount of rolling up will surface it; you find out when the client
-// asks why it isn't live. Writing the assignment down is what closes that hole.
-// Austin-side only: assignments live in HIS tracker, and nothing is pushed to anyone.
-const ASSIGNMENTS_KEY = "director-assignments";
-function loadAssignments(){
-  try { const a = JSON.parse(localStorage.getItem(ASSIGNMENTS_KEY) || "[]"); return Array.isArray(a) ? a : []; }
-  catch(e){ return []; }
-}
-function saveAssignments(list){
-  try { localStorage.setItem(ASSIGNMENTS_KEY, JSON.stringify(list||[])); return true; } catch(e){ return false; }
-}
-
-// Has an assigned campaign actually been built, and by the right person?
-// Three outcomes, and the third is the one you'd never otherwise catch:
-//   built     — a matching campaign exists in the assigned manager's tracker
-//   elsewhere — it exists, but in somebody ELSE's tracker (assigned to Nash, built by Adam)
-//   waiting   — nobody has it yet
-// Matching is on the client name, normalised, allowing one to contain the other — "Pearl Hawaii"
-// finds "Pearl Hawaii FCU". Loose enough to avoid a permanent false "waiting", and the cost of a
-// false "built" is only a missing nudge, never wrong data.
-function assignmentStatus(asg, ownCampaigns, ownName, team){
-  const norm = s => String(s||"").toLowerCase().replace(/[^a-z0-9 ]/g," ").replace(/\s+/g," ").trim();
-  const want = norm(asg && asg.client);
-  if(!want) return { state:"waiting", by:null };
-  const hit = list => (list||[]).some(c=>{
-    const n = norm(c.campaignName);
-    return !!n && (n === want || n.includes(want) || want.includes(n));
-  });
-  const holders = [];
-  if(hit(ownCampaigns)) holders.push(ownName || "Me");
-  Object.keys(team||{}).forEach(k=>{ if(hit(team[k] && team[k].campaigns)) holders.push((team[k] && team[k].cm) || k); });
-  if(!holders.length) return { state:"waiting", by:null };
-  const right = holders.find(h => samePerson(h, asg.cm));
-  return right ? { state:"built", by:right } : { state:"elsewhere", by:holders[0] };
-}
 
 // How long an assignment has been waiting. Days, because this is a "has it been picked up?"
 // signal, not an hourly one.
@@ -194,6 +158,29 @@ function samePerson(x, y){
   if(aw[0] && bw[0] && aw[0] === bw[0]) return true;   // same first name
   if(a.includes(b) || b.includes(a)) return true;      // one is a prefix/subset of the other
   return false;
+}
+
+// A colour per campaign manager, so one person's rows are scannable in a 470-row matrix.
+// Hues are well separated and deliberately avoid red and amber-as-alarm, which already mean
+// "off" and "behind" elsewhere in the tracker — a manager's colour must never read as a status.
+const CM_COLORS_DARK  = ["#00d9ff","#a78bfa","#4ade80","#f472b6","#fbbf24","#fb923c","#2dd4bf","#60a5fa"];
+const CM_COLORS_LIGHT = ["#0e7490","#6d28d9","#15803d","#be185d","#a16207","#c2410c","#0f766e","#1d4ed8"];
+// Assigned by a hash of the NAME, not by position, so a manager keeps their colour when someone
+// else is added or removed. On a collision the next free slot is taken, so with up to 8 managers
+// loaded no two ever share a colour.
+function cmColorMap(names, light){
+  const pal = light ? CM_COLORS_LIGHT : CM_COLORS_DARK;
+  const list = [...new Set((names||[]).map(n=>String(n||"").trim()).filter(Boolean))].sort();
+  const taken = new Set(), out = {};
+  list.forEach(n=>{
+    let h = 0;
+    for(let i=0;i<n.length;i++) h = (h*31 + n.charCodeAt(i)) >>> 0;
+    let idx = h % pal.length;
+    for(let k=0; k<pal.length && taken.has(idx); k++) idx = (idx+1) % pal.length;
+    taken.add(idx);
+    out[n] = pal[idx];
+  });
+  return out;
 }
 
 // Does the file's own claim of ownership disagree with the manager it's filed under?
@@ -295,7 +282,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/22/2026a";
+const APP_VERSION = "12/22/2026b";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -15483,7 +15470,7 @@ const catColor = (cat) => {
 // CM picker for the Org Overview — assign a Campaign Manager, and manage the shared list INLINE via + / −
 // right in the dropdown (no separate button). Uses a fixed-position popover so it isn't clipped by the
 // matrix's scroll container.
-function CmPicker({ value, options, onSelect, onAdd, onRemove }) {
+function CmPicker({ value, options, onSelect, onAdd, onRemove, color=null }) {
   const [open, setOpen] = React.useState(false);
   const [pos, setPos]   = React.useState(null);
   const [draft, setDraft] = React.useState("");
@@ -15499,10 +15486,15 @@ function CmPicker({ value, options, onSelect, onAdd, onRemove }) {
     return ()=>{ document.removeEventListener("mousedown", close); window.removeEventListener("scroll", onScroll, true); window.removeEventListener("resize", onScroll); };
   },[open]);
   const cyan=_lm?"#0369a1":"#7dd3fc", chipBg=_lm?"#e0f2fe":"#07293b", chipBd=_lm?"#bae6fd":"#0e7490", txt=_lm?"#0f172a":"#edf4ff", txtD=_lm?"#94a3b8":"#4d6e8a", menuBg=_lm?"#ffffff":"#0e1a2e", bd=_lm?"#e2e8f0":"#334155";
+  // A per-manager colour, when one was supplied, so a 470-row matrix can be scanned by who owns
+  // what. Falls back to the original cyan chip, which is what a lone tracker still shows.
+  const chipFg = value ? (color || cyan) : txtD;
+  const chipBorder = value ? (color || chipBd) : bd;
+  const chipFill = value ? (color ? (color + "1f") : chipBg) : "transparent";
   return (
     <>
       <button ref={btnRef} onClick={()=> open?setOpen(false):openMenu()}
-        style={{minWidth:120,textAlign:"left",fontSize:11,fontWeight:700,color:value?cyan:txtD,background:value?chipBg:"transparent",border:`1px solid ${value?chipBd:bd}`,borderRadius:5,padding:"3px 8px",cursor:"pointer",whiteSpace:"nowrap",display:"flex",alignItems:"center",gap:6,justifyContent:"space-between"}}>
+        style={{minWidth:120,textAlign:"left",fontSize:11,fontWeight:700,color:chipFg,background:chipFill,border:`1px solid ${chipBorder}`,borderRadius:5,padding:"3px 8px",cursor:"pointer",whiteSpace:"nowrap",display:"flex",alignItems:"center",gap:6,justifyContent:"space-between"}}>
         <span style={{overflow:"hidden",textOverflow:"ellipsis"}}>{value||"— Unassigned —"}</span><span style={{fontSize:8,opacity:0.7}}>▾</span>
       </button>
       {open && pos && (
@@ -15689,8 +15681,22 @@ function OrgMatrixView({ campaigns=[] }) {
     if(auto.length) return auto.join(" + ");
     return cmList.includes(cmName) ? cmName : "";
   };
+  // Every manager with campaigns in this view, for the filter dropdown.
+  const cmChoices = React.useMemo(()=>{
+    const s = new Set();
+    (rows||[]).forEach(c=>{ const n=(c._cm||"").trim(); if(n) s.add(n); });
+    return [...s].sort();
+  }, [rows]);
+  const [cmFilter, setCmFilter] = React.useState("");
+  const passCm = (c)=> !cmFilter || (c._cm||"").trim() === cmFilter;
+  // Colours are drawn from every manager who could appear in the column — the ones with campaigns
+  // here AND the ones in the roster — so hand-assigning a row to someone doesn't leave it grey.
+  const cmHue = React.useMemo(()=> cmColorMap([...cmChoices, ...(cmList||[])], _lm), [cmChoices, cmList, _lm]);
+
   const ql = q.trim().toLowerCase();
-  const passQ = (c)=> !ql || (c.campaignName||"").toLowerCase().includes(ql) || (c.mediaPartner||"").toLowerCase().includes(ql) || (c.platform||"").toLowerCase().includes(ql) || (c.category||"").toLowerCase().includes(ql);
+  // `_cm` is in the haystack too: with several managers loaded this view is mostly "show me one
+  // person's book", and without it typing a manager's name returned nothing at all.
+  const passQ = (c)=> !ql || (c.campaignName||"").toLowerCase().includes(ql) || (c.mediaPartner||"").toLowerCase().includes(ql) || (c.platform||"").toLowerCase().includes(ql) || (c.category||"").toLowerCase().includes(ql) || (c._cm||"").toLowerCase().includes(ql);
   // Effective status of one campaign line: off (paused) · pending (starts in the future) · ended (flight over) · active.
   const _today = getToday();
   const effStatus = (c) => {
@@ -15707,7 +15713,7 @@ function OrgMatrixView({ campaigns=[] }) {
   // Group: partner (station) → client-campaign (by name) → { platforms, dates, impr, budget, categories, statuses }
   const byPartner = React.useMemo(()=>{
     const out = {};
-    rows.filter(passQ).forEach(c=>{
+    rows.filter(c=>passCm(c) && passQ(c)).forEach(c=>{
       const partner = (c.mediaPartner||"").trim() || "— No partner —";
       const client  = (c.campaignName||"").trim() || "—";
       (out[partner] = out[partner] || {});
@@ -15728,7 +15734,7 @@ function OrgMatrixView({ campaigns=[] }) {
       g.statuses.add(effStatus(c));
     });
     return out;
-  }, [rows, ql]);
+  }, [rows, ql, cmFilter]);
   const partnersSorted = Object.keys(byPartner).sort();
   const totalClients = partnersSorted.reduce((s,p)=>s+Object.keys(byPartner[p]).length,0);
   const fmtK = n => n>=1000000?(+(n/1000000).toFixed(2))+"M":n>=1000?(+(n/1000).toFixed(n>=10000?0:1))+"K":String(Math.round(n||0));
@@ -15817,8 +15823,20 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
         <div style={{fontSize:18,fontWeight:800,color:txt}}>📊 Org Overview</div>
         <span style={{fontSize:12,color:txtS}}>{totalClients} campaign{totalClients!==1?"s":""} · {partnersSorted.length} partner{partnersSorted.length!==1?"s":""} · {platforms.length} platforms</span>
         <span style={{flex:1}}/>
-        <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search client / partner / platform…"
+        <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search client / partner / manager…"
           style={{background:_lm?"#ffffff":"#0e1a2e",border:`1px solid ${cardBd}`,borderRadius:7,padding:"7px 11px",color:txt,fontSize:12.5,width:240,outline:"none"}}/>
+        {/* Only worth showing once somebody else's book is loaded — on a lone tracker every row is
+            yours and the control would just be another thing on the page. */}
+        {cmChoices.length>1 && (
+          <select value={cmFilter} onChange={e=>setCmFilter(e.target.value)}
+            title="Show only one manager's campaigns"
+            style={{background:_lm?"#ffffff":"#0e1a2e",border:`1px solid ${cardBd}`,borderRadius:7,
+              padding:"7px 9px",color:cmFilter?(_lm?"#1d4ed8":"#00d9ff"):txt,fontSize:12.5,
+              fontWeight:cmFilter?700:500,outline:"none"}}>
+            <option value="">All managers</option>
+            {cmChoices.map(n=><option key={n} value={n}>{n}</option>)}
+          </select>
+        )}
         <div style={{display:"flex",border:`1px solid ${cardBd}`,borderRadius:7,overflow:"hidden"}}>
           {[["impr","Impressions"],["budget","Budget"]].map(([k,l])=>(
             <button key={k} onClick={()=>setMetric(k)} style={{padding:"7px 11px",fontSize:11.5,fontWeight:700,border:"none",cursor:"pointer",background:metric===k?(_lm?"#dbeafe":"#0a2540"):"transparent",color:metric===k?(_lm?"#1d4ed8":"#00d9ff"):txtS}}>{l}</button>
@@ -15841,19 +15859,27 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
       {/* Data-scope note — says what you're ACTUALLY looking at. It used to promise a roll-up
           "once connected"; now that the roll-up exists, a stale caption claiming you're seeing only
           your own campaigns while the table shows everyone's would be worse than no caption. */}
-      <div style={{fontSize:11,color:txtD,marginBottom:10,padding:"7px 11px",background:_lm?"#f8fafc":"#0e1a2e",border:`1px solid ${cardBd}`,borderRadius:8}}>
-        {(()=>{
-          const cms = [...new Set(rows.map(c=>c._cm).filter(Boolean))];
-          const others = cms.filter(n=>!(rows.find(c=>c._cm===n && !c._cmReadOnly)));
-          // Only point at the roll-up panel if the reader actually HAS one. A CM has no Team
-          // roll-up, so telling them to use it would send them looking for something that isn't there.
-          let isDirector=false; try{ isDirector = localStorage.getItem(DIRECTOR_MODE_KEY)==="1"; }catch(e){}
-          if(!others.length) return isDirector
-            ? <>Showing <b style={{color:txtS}}>this tracker's</b> campaigns. Load your managers' files in <b style={{color:txtS}}>Team roll-up</b> above to see the whole organization here.</>
-            : <>Every campaign in <b style={{color:txtS}}>your</b> tracker, grouped by station — who's running on what, and when each flight ends.</>;
-          return <>Showing <b style={{color:txtS}}>your campaigns plus {others.length} manager{others.length!==1?"s":""}</b> ({others.join(", ")}). Their rows are <b style={{color:txtS}}>read-only</b> — edit anything there in their own tracker, not here.</>;
-        })()}
-      </div>
+      {(()=>{
+        const cms = [...new Set(rows.map(c=>c._cm).filter(Boolean))];
+        const others = cms.filter(n=>!(rows.find(c=>c._cm===n && !c._cmReadOnly)));
+        // Only point at the roll-up panel if the reader actually HAS one. A CM has no Team
+        // roll-up, so telling them to use it would send them looking for something that isn't there.
+        let isDirector=false; try{ isDirector = localStorage.getItem(DIRECTOR_MODE_KEY)==="1"; }catch(e){}
+        // On a lone tracker there is nothing to disclaim — every row is yours and the table says so.
+        // The note earns its space only when it tells you something the table cannot: that somebody
+        // else's data is mixed in and read-only, or that a roll-up exists and is empty.
+        const note = others.length
+          ? <>Showing <b style={{color:txtS}}>your campaigns plus {others.length} manager{others.length!==1?"s":""}</b> ({others.join(", ")}). Their rows are <b style={{color:txtS}}>read-only</b> — edit anything there in their own tracker, not here.</>
+          : (isDirector
+              ? <>Showing <b style={{color:txtS}}>this tracker's</b> campaigns. Load your managers' files in <b style={{color:txtS}}>Team roll-up</b> above to see the whole organization here.</>
+              : null);
+        if(!note) return null;
+        return (
+          <div style={{fontSize:11,color:txtD,marginBottom:10,padding:"7px 11px",background:_lm?"#f8fafc":"#0e1a2e",border:`1px solid ${cardBd}`,borderRadius:8}}>
+            {note}
+          </div>
+        );
+      })()}
       {/* Matrix */}
       <div style={{border:`1px solid ${cardBd}`,borderRadius:10,overflow:"auto",maxHeight:"72vh",background:bg}}>
         <table style={{borderCollapse:"separate",borderSpacing:0,width:"100%",minWidth:820}}>
@@ -15921,7 +15947,7 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
                             <span title={`Two managers show campaigns for this client: ${[...g.cms].join(", ")}. Either it's genuinely shared, or it was set up twice — worth a check. Pick one below to settle it.`}
                               style={{fontSize:10,fontWeight:800,color:_lm?"#b45309":"#fbbf24",marginRight:5,cursor:"help"}}>⚠</span>
                           )}
-                          <CmPicker value={cmOf(g, metaOf(nk))} options={cmList}
+                          <CmPicker value={cmOf(g, metaOf(nk))} options={cmList} color={cmHue[cmOf(g, metaOf(nk))]||null}
                             onSelect={(v)=>setMeta(nk,"cm",v)} onAdd={addCm} onRemove={removeCm}/>
                         </td>
                         {platforms.map(p=>(
@@ -16146,6 +16172,9 @@ function TeamRollupPanel({ onChange }) {
   };
 
   const names = Object.keys(team).sort();
+  // Same assignment the Org Overview column uses, keyed off the manager's DISPLAY name, so a
+  // person is the same colour in both places.
+  const hue = React.useMemo(()=> cmColorMap(names.map(n=>(team[n]&&team[n].cm)||n), _l), [team, _l]);
   const totalCamps = names.reduce((s,n)=>s+(team[n].campaigns||[]).length,0);
   const stale = names.filter(n=>teamFreshness(team[n], now).tone==="stale");
 
@@ -16205,8 +16234,10 @@ function TeamRollupPanel({ onChange }) {
             return (
               <div key={n} style={{display:"flex",alignItems:"center",gap:9,fontSize:11.5,
                 color:_l?"#334155":"#c7d9ea",padding:"3px 0"}}>
+                {/* The dot stays freshness (green/amber/red) — that's the thing you must not miss.
+                    The NAME carries the manager's own colour, matching the Org Overview column. */}
                 <span style={{width:9,height:9,borderRadius:999,background:tone.c,flexShrink:0}}/>
-                <span style={{fontWeight:700,minWidth:120}}>{r.cm}</span>
+                <span style={{fontWeight:700,minWidth:120,color:hue[r.cm]||undefined}}>{r.cm}</span>
                 <span style={{color:_l?"#64748b":"#7a9bbf",minWidth:160}}>
                   {(r.campaigns||[]).length.toLocaleString()} campaigns · {(r.reminders||[]).length.toLocaleString()} reminders
                 </span>
@@ -16538,6 +16569,11 @@ function OrgMoneyPanel({ ownName="Me", team={}, month, months=[], onMonth=()=>{}
   const own = React.useMemo(()=>{ try{ const s=localStorage.getItem(REVENUE_SUMMARY_KEY); return s?JSON.parse(s):null; }catch(e){ return null; } },[]);
   const data = React.useMemo(()=> orgMoney(ownName, own, team, month), [ownName, own, team, month]);
   const [tab, setTab] = React.useState("manager");
+  // Collapsed by default. The day-to-day question of this page is "who runs what", not "what did we
+  // bill" — four money tiles and two warning chips sitting open above the matrix is most of what
+  // made this view feel busy. One click opens it, and the choice sticks for the session.
+  const [open, setOpen] = React.useState(()=>{ try{ return sessionStorage.getItem("org-money-open")==="1"; }catch(e){ return false; } });
+  const toggle = ()=> setOpen(v=>{ const n=!v; try{ sessionStorage.setItem("org-money-open", n?"1":"0"); }catch(e){} return n; });
 
   const money = n => (n<0?"-":"") + "$" + Math.abs(Math.round(n)).toLocaleString();
   const pct = n => n==null ? "—" : `${n.toFixed(1)}%`;
@@ -16559,27 +16595,36 @@ function OrgMoneyPanel({ ownName="Me", team={}, month, months=[], onMonth=()=>{}
     <div style={{border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`,borderRadius:10,padding:12,marginBottom:14,
       background:_l?"#f8fafc":"#0b1628"}}>
       <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:10}}>
-        <span style={{fontSize:12.5,fontWeight:800,color:txt}}>💵 Org money</span>
-        <select value={month} onChange={e=>onMonth(e.target.value)}
+        <button onClick={toggle} title={open?"Hide the money figures":"Show revenue, cost, profit and margin across the team"}
+          style={{display:"flex",alignItems:"center",gap:6,padding:0,border:"none",background:"none",cursor:"pointer"}}>
+          <span style={{fontSize:10,color:dim,width:9,display:"inline-block"}}>{open?"▾":"▸"}</span>
+          <span style={{fontSize:12.5,fontWeight:800,color:txt}}>💵 Org money</span>
+        </button>
+        {!open && (
+          <span style={{fontSize:11,color:dim}}>
+            {money(data.total.revRealized)} revenue · {pct(data.total.margin)} margin · {month}
+          </span>
+        )}
+        {open && <select value={month} onChange={e=>onMonth(e.target.value)}
           style={{padding:"3px 7px",fontSize:11.5,borderRadius:6,border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,
             background:_l?"#fff":"#0e1a2e",color:txt}}>
           {months.map(m=><option key={m} value={m}>{m}</option>)}
-        </select>
-        <span style={{fontSize:11,color:dim}}>
+        </select>}
+        {open && <span style={{fontSize:11,color:dim}}>
           {data.perManager.length} manager{data.perManager.length!==1?"s":""} · {data.total.campaigns} campaigns billing
-        </span>
-        {data.total.pending>0 && (
+        </span>}
+        {open && data.total.pending>0 && (
           <span title={`${data.total.pending} campaigns have revenue booked but no spend recorded yet this month, so profit and margin here read HIGH until their spend lands. Normal mid-month; it settles as check-ins come in.`}
             style={{fontSize:10.5,fontWeight:800,color:warn,background:_l?"#fef3c7":"#3a2a08",
               padding:"2px 7px",borderRadius:999,cursor:"help"}}>⚠ {data.total.pending} awaiting spend</span>
         )}
-        {data.missing.length>0 && (
+        {open && data.missing.length>0 && (
           <span title={`No revenue summary in ${data.missing.join(", ")}'s file — their revenue is NOT in these totals. It appears once they open their Revenue tab and back up again. They are not counted as zero.`}
             style={{fontSize:10.5,fontWeight:800,color:bad,background:_l?"#fee2e2":"#3a1010",
               padding:"2px 7px",borderRadius:999,cursor:"help"}}>⚠ {data.missing.length} not reporting</span>
         )}
         <span style={{flex:1}}/>
-        {["manager","vendor"].map(k=>(
+        {open && ["manager","vendor"].map(k=>(
           <button key={k} onClick={()=>setTab(k)}
             style={{padding:"3px 10px",fontSize:11,fontWeight:tab===k?800:600,borderRadius:6,
               border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`,cursor:"pointer",
@@ -16590,6 +16635,7 @@ function OrgMoneyPanel({ ownName="Me", team={}, month, months=[], onMonth=()=>{}
         ))}
       </div>
 
+      {open && (<>
       <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:10}}>
         {/* Mirrors the Revenue tab's own Revenue tile exactly — tracked revenue as the figure, pending
             as a sub-line. Showing total billed here instead would make a one-manager cross-check
@@ -16660,93 +16706,7 @@ function OrgMoneyPanel({ ownName="Me", team={}, month, months=[], onMonth=()=>{}
           return <> Oldest figures: <b style={{color:_l?"#475569":"#9fb8b5"}}>{oldest.name}</b>, {fmtDate(oldest.computedAt.slice(0,10))}.</>;
         })()}
       </div>
-    </div>
-  );
-}
-
-// Assignment list — "I gave Nash this client." Shows whether it's actually been built yet.
-// Sits beside the roll-up because the two answer opposite questions: the roll-up shows what exists,
-// this shows what should.
-function AssignmentsPanel({ ownCampaigns=[], ownName="Me", team={}, cmOptions=[] }) {
-  const _l = _lm;
-  const [list, setList] = React.useState(()=>loadAssignments());
-  const [client, setClient] = React.useState("");
-  const [who, setWho] = React.useState("");
-  const listRef = React.useRef(list);
-  const commit = (next)=>{ listRef.current = next; setList(next); saveAssignments(next); };
-
-  const add = ()=>{
-    const c = client.trim(), w = who.trim();
-    if(c.length<2 || !w) return;
-    commit([...listRef.current, { id:Date.now(), client:c, cm:w, assignedAt:new Date().toISOString() }]);
-    setClient("");   // keep `who` — you usually hand several accounts to the same person at once
-  };
-  const remove = (id)=> commit(listRef.current.filter(a=>a.id!==id));
-
-  const now = Date.now();
-  const rows = list.map(a=>({ a, st:assignmentStatus(a, ownCampaigns, ownName, team), age:assignmentAgeDays(a, now) }))
-    // Waiting longest first — the whole point is that an old unbuilt assignment rises to the top.
-    .sort((x,y)=>{
-      const rank = s => s.state==="waiting" ? 0 : s.state==="elsewhere" ? 1 : 2;
-      return rank(x.st)-rank(y.st) || (y.age||0)-(x.age||0);
-    });
-  const waiting = rows.filter(r=>r.st.state==="waiting").length;
-  const misplaced = rows.filter(r=>r.st.state==="elsewhere").length;
-
-  return (
-    <div style={{border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`,borderRadius:10,padding:12,marginBottom:14,
-      background:_l?"#f8fafc":"#0b1628"}}>
-      <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:rows.length?10:0}}>
-        <span style={{fontSize:12.5,fontWeight:800,color:_l?"#0f172a":"#e2e8f0"}}>📌 Assigned work</span>
-        <span style={{fontSize:11,color:_l?"#64748b":"#7a9bbf"}}>
-          {rows.length
-            ? `${rows.length} assigned · ${waiting ? `${waiting} not built yet` : "all built"}`
-            : "nothing assigned — add a client you've handed to someone"}
-        </span>
-        {misplaced>0 && <span title="Built, but by a different manager than you assigned it to."
-          style={{fontSize:10.5,fontWeight:800,color:_l?"#b45309":"#fbbf24",background:_l?"#fef3c7":"#3a2a08",
-            padding:"2px 7px",borderRadius:999,cursor:"help"}}>⚠ {misplaced} with someone else</span>}
-        <span style={{flex:1}}/>
-        <input value={client} onChange={e=>setClient(e.target.value)}
-          onKeyDown={e=>{ if(e.key==="Enter") add(); }} placeholder="Client / campaign name"
-          style={{width:190,padding:"5px 8px",fontSize:11.5,borderRadius:6,border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,
-            background:_l?"#fff":"#0e1a2e",color:_l?"#0f172a":"#e2e8f0"}}/>
-        <input value={who} onChange={e=>setWho(e.target.value)} list="cm-options"
-          onKeyDown={e=>{ if(e.key==="Enter") add(); }} placeholder="Assign to"
-          style={{width:130,padding:"5px 8px",fontSize:11.5,borderRadius:6,border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,
-            background:_l?"#fff":"#0e1a2e",color:_l?"#0f172a":"#e2e8f0"}}/>
-        <datalist id="cm-options">{cmOptions.map(n=><option key={n} value={n}/>)}</datalist>
-        <button onClick={add} disabled={client.trim().length<2 || !who.trim()}
-          style={{padding:"5px 11px",fontSize:11.5,fontWeight:700,borderRadius:6,border:"none",
-            cursor:(client.trim().length<2||!who.trim())?"default":"pointer",
-            opacity:(client.trim().length<2||!who.trim())?0.5:1,
-            background:_l?"#dbeafe":"#0a2540",color:_l?"#1d4ed8":"#00d9ff"}}>+ Assign</button>
-      </div>
-      {rows.length>0 && (
-        <div style={{display:"flex",flexDirection:"column",gap:4}}>
-          {rows.map(({a,st,age})=>{
-            const tone = st.state==="built" ? {c:"#22c55e",t:"✓ built"}
-                       : st.state==="elsewhere" ? {c:_l?"#b45309":"#fbbf24",t:`⚠ built by ${st.by}`}
-                       : {c: (age!=null && age>=3) ? "#ef4444" : (_l?"#64748b":"#7a9bbf"), t:"not built yet"};
-            return (
-              <div key={a.id} style={{display:"flex",alignItems:"center",gap:9,fontSize:11.5,color:_l?"#334155":"#c7d9ea",padding:"2px 0"}}>
-                <span style={{width:8,height:8,borderRadius:999,background:tone.c,flexShrink:0}}/>
-                <span style={{fontWeight:700,minWidth:190,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}
-                  title={a.client}>{a.client}</span>
-                <span style={{color:_l?"#64748b":"#7a9bbf",minWidth:110}}>→ {a.cm}</span>
-                <span style={{color:tone.c,fontWeight:700,minWidth:150}}>{tone.t}</span>
-                <span style={{color:_l?"#94a3b8":"#64748b"}}>
-                  {age==null ? "" : age===0 ? "assigned today" : `assigned ${age} day${age!==1?"s":""} ago`}
-                </span>
-                <span style={{flex:1}}/>
-                <button onClick={()=>remove(a.id)} title="Remove from the assignment list (doesn't touch any campaign)"
-                  style={{padding:"2px 7px",fontSize:10.5,fontWeight:700,borderRadius:5,border:"none",cursor:"pointer",
-                    background:"transparent",color:_l?"#94a3b8":"#64748b"}}>✕</button>
-              </div>
-            );
-          })}
-        </div>
-      )}
+      </>)}
     </div>
   );
 }
@@ -16803,10 +16763,6 @@ function ReportsTabWrapper({ campaigns=[], archive=[], reminders=[] }) {
           )}
         </>);
       })()}
-      {directorMode && view==="overview" && (
-        <AssignmentsPanel ownCampaigns={campaigns} ownName={selfName} team={team}
-          cmOptions={Object.keys(team).sort()}/>
-      )}
       {view==="overview" ? <OrgMatrixView campaigns={orgCampaigns}/> : <ReportingDashboard campaigns={campaigns} archive={archive}/>}
     </div>
   );
