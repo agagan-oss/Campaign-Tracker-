@@ -292,7 +292,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/22/2026c";
+const APP_VERSION = "12/22/2026d";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -948,6 +948,16 @@ function derivePartnerAbbr(name){
   if(use.length===1) return use[0].slice(0,4).toUpperCase();
   return use.map(w=>w[0]).join("").slice(0,5).toUpperCase();
 }
+// When a campaign was created, in ms — campaign ids are Date.now() at the moment "Add Campaign" is
+// pressed, so no separate createdAt field is needed and it works on a teammate's slimmed rows too.
+// Returns 0 for anything that isn't a plausible past timestamp (hand-made ids, imported oddities),
+// which reads as "unknown" everywhere rather than as a wrong date.
+function addedAt(c){
+  const n = Number(c && c.id);
+  if(!isFinite(n) || n < 1.4e12 || n > Date.now()) return 0;
+  return n;
+}
+
 // The code to actually show for a partner, given the (possibly empty) custom map.
 function partnerAbbrOf(name, map){
   const raw = String(name||"").trim();
@@ -15699,6 +15709,16 @@ function OrgMatrixView({ campaigns=[] }) {
   }, [rows]);
   const [cmFilter, setCmFilter] = React.useState("");
   const passCm = (c)=> !cmFilter || (c._cm||"").trim() === cmFilter;
+  // Short partner codes, the same ones the Campaigns tab shows. Editable from the Partner column's
+  // ✎ — set one there and this view follows.
+  const partnerAbbr = React.useMemo(()=> loadPartnerAbbr(), []);
+
+  // When a campaign was added. Campaign ids are Date.now() at creation, so this needs no new field
+  // and works for a teammate's rolled-up rows too (id is one of the fields kept). Guarded: a value
+  // that isn't a plausible past millisecond timestamp just means "unknown", never a bogus date.
+  const [newOnly, setNewOnly] = React.useState(false);
+  const NEW_DAYS = 14;   // two weeks reads as "since I last looked"; 30 made a third of all rows glow
+  const passNew = (c)=> !newOnly || (Date.now() - addedAt(c)) <= NEW_DAYS*864e5;
   // Colours are drawn from every manager who could appear in the column — the ones with campaigns
   // here AND the ones in the roster — so hand-assigning a row to someone doesn't leave it grey.
   const cmHue = React.useMemo(()=> cmColorMap([...cmChoices, ...(cmList||[])], _lm), [cmChoices, cmList, _lm]);
@@ -15723,11 +15743,17 @@ function OrgMatrixView({ campaigns=[] }) {
   // Group: partner (station) → client-campaign (by name) → { platforms, dates, impr, budget, categories, statuses }
   const byPartner = React.useMemo(()=>{
     const out = {};
-    rows.filter(c=>passCm(c) && passQ(c)).forEach(c=>{
-      const partner = (c.mediaPartner||"").trim() || "— No partner —";
+    rows.filter(c=>passCm(c) && passQ(c) && passNew(c)).forEach(c=>{
+      // Group by the short partner CODE, not the typed-out station name. Two wins: "ALL-KWWL"
+      // instead of "Allen Media Broadcasting - KWWL Waterloo", and the three ways that station is
+      // spelled collapse into ONE group, because they all carry the same code.
+      const full = (c.mediaPartner||"").trim();
+      const partner = (full ? partnerAbbrOf(full, partnerAbbr) : "") || "— No partner —";
       const client  = (c.campaignName||"").trim() || "—";
       (out[partner] = out[partner] || {});
-      const g = out[partner][client] = out[partner][client] || { platforms:new Set(), start:null, end:null, impr:0, budget:0, category:"", statuses:new Set(), lines:[], cms:new Set() };
+      const g = out[partner][client] = out[partner][client] || { platforms:new Set(), start:null, end:null, impr:0, budget:0, category:"", statuses:new Set(), lines:[], cms:new Set(), fulls:new Set(), addedAt:0 };
+      if(full) g.fulls.add(full);          // the spellings behind the code, for the group's tooltip
+      const at = addedAt(c); if(at > g.addedAt) g.addedAt = at;   // newest line decides "recent"
       // Who runs this? `_cm` is stamped by mergedOrgCampaigns from WHICH FILE the campaign arrived
       // in — every campaign in a teammate's export is theirs, so attribution needs no hand-typing.
       // A Set because a client group spans platform lines: normally one manager, but if a client is
@@ -15744,7 +15770,7 @@ function OrgMatrixView({ campaigns=[] }) {
       g.statuses.add(effStatus(c));
     });
     return out;
-  }, [rows, ql, cmFilter]);
+  }, [rows, ql, cmFilter, newOnly, partnerAbbr]);
   const partnersSorted = Object.keys(byPartner).sort();
   const totalClients = partnersSorted.reduce((s,p)=>s+Object.keys(byPartner[p]).length,0);
   const fmtK = n => n>=1000000?(+(n/1000000).toFixed(2))+"M":n>=1000?(+(n/1000).toFixed(n>=10000?0:1))+"K":String(Math.round(n||0));
@@ -15852,6 +15878,13 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
             <button key={k} onClick={()=>setMetric(k)} style={{padding:"7px 11px",fontSize:11.5,fontWeight:700,border:"none",cursor:"pointer",background:metric===k?(_lm?"#dbeafe":"#0a2540"):"transparent",color:metric===k?(_lm?"#1d4ed8":"#00d9ff"):txtS}}>{l}</button>
           ))}
         </div>
+        <button onClick={()=>setNewOnly(v=>!v)}
+          title={`Show only campaigns added in the last ${NEW_DAYS} days. "Added" is when the campaign was created in a tracker, not when its flight starts.`}
+          style={{padding:"7px 11px",fontSize:11.5,fontWeight:newOnly?800:600,borderRadius:7,cursor:"pointer",whiteSpace:"nowrap",
+            background:newOnly?(_lm?"#dcfce7":"#06281c"):"transparent",
+            border:`1px solid ${newOnly?"#00c896":cardBd}`,color:newOnly?(_lm?"#15803d":"#00e5a0"):txtS}}>
+          ✨ New ({NEW_DAYS}d)
+        </button>
         <label style={{display:"flex",alignItems:"center",gap:5,fontSize:11.5,color:txtS,cursor:"pointer"}}>
           <input type="checkbox" checked={inclArchived} onChange={e=>setInclArchived(e.target.checked)}/> Include archived
         </label>
@@ -15923,7 +15956,15 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
                   <tr>
                     <td colSpan={platforms.length+7} style={{padding:"6px 10px",background:_lm?"#eef2ff":"#0a1a30",borderBottom:`1px solid ${cardBd}`,borderTop:`1px solid ${cardBd}`,position:"sticky",left:0}}>
                       <span style={{display:"inline-flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
-                        <span style={{fontSize:11.5,fontWeight:800,color:_lm?"#3730a3":"#93c5fd",textTransform:"uppercase",letterSpacing:"0.05em"}}>{partner}</span>
+                        {(()=>{
+                          // The code is short on purpose; the tooltip carries the station names it
+                          // stands for, including every spelling folded into it.
+                          const fulls = [...new Set(names.flatMap(n=>[...(clients[n].fulls||[])]))].sort();
+                          const tip = fulls.length
+                            ? (fulls.length>1 ? `${fulls.length} spellings of this station:\n• ${fulls.join("\n• ")}` : fulls[0])
+                            : "No partner set";
+                          return <span title={tip} style={{fontSize:11.5,fontWeight:800,color:_lm?"#3730a3":"#93c5fd",textTransform:"uppercase",letterSpacing:"0.05em",cursor:"help"}}>{partner}</span>;
+                        })()}
                         <span style={{fontSize:10.5,color:txtD}}>{names.length} campaign{names.length!==1?"s":""}</span>
                         <PrefsPopover value={partnerPrefs[partner]||""} onSave={v=>setPartnerPref(partner,v)} label={`${partner} — client preferences`}/>
                       </span>
@@ -15942,6 +15983,14 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
                           <span style={{display:"inline-block",width:12,color:txtD,fontSize:9,transform:isExp?"rotate(90deg)":"none",transition:"transform .12s"}}>▸</span>
                           <span title={sc.l} style={{fontSize:8.5,fontWeight:800,color:sc.c,background:sc.c+"22",border:`1px solid ${sc.c}66`,borderRadius:3,padding:"0 5px",marginRight:6,textTransform:"uppercase",letterSpacing:"0.03em"}}>{sc.l}</span>
                           <span style={{borderBottom:`1px dotted ${txtD}`}}>{name}</span>
+                          {/* Added recently. Shown always, not only when the New filter is on, so a
+                              new campaign is noticeable while scanning rather than only when hunted. */}
+                          {g.addedAt>0 && (Date.now()-g.addedAt) <= NEW_DAYS*864e5 && (
+                            <span title={`Added ${fmtDate(new Date(g.addedAt).toISOString().slice(0,10))}`}
+                              style={{marginLeft:7,fontSize:8.5,fontWeight:800,color:_lm?"#15803d":"#00e5a0",
+                                background:_lm?"#dcfce7":"#06281c",border:`1px solid ${_lm?"#86efac":"#00c89655"}`,
+                                borderRadius:3,padding:"0 5px",letterSpacing:"0.03em",cursor:"help"}}>✨ NEW</span>
+                          )}
                         </td>
                         <td style={{...td,padding:"3px 6px",overflow:"visible"}}>
                           <CatPicker value={metaOf(nk).category ?? (g.category||"")} options={catList} colorOf={catColor} onSelect={(v)=>setMeta(nk,"category",v)} onAdd={addCat} onRemove={removeCat}/>
