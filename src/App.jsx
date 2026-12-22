@@ -62,11 +62,26 @@ const REVENUE_SUMMARY_KEY = "revenue-summary";
 // history. Stripping the heavy time-series arrays takes a teammate's campaigns from ~0.68MB to
 // ~0.23MB (measured on a real 149-campaign export), so 5 teammates cost ~1.2MB instead of ~3.4MB.
 // Everything else is kept verbatim, so Org Overview keeps working without enumerating fields.
-const TEAM_HEAVY_FIELDS = ["metricSeries","ttdSnapshots","snapSnapshots","metaSnapshots","dspSnapshots",
-                           "checkInLog","history","priorBreakdown","dailySeries","monthlyMetrics"];
+// An ALLOWLIST, not a denylist: a teammate's record keeps only the fields the roster actually
+// renders, and everything else about their book — spend, CPM, CTR, notes, contract values, change
+// history, check-in logs, reminders, folder paths — is dropped on the way in and never stored here.
+// A denylist kept whatever was added next by default, which is the wrong default for somebody
+// else's data. Anything genuinely needed later belongs in THEIR tracker, which is still the only
+// place it lives.
+const TEAM_KEEP_FIELDS = [
+  "id",             // unique per tracker — this is what stops a campaign being counted twice
+  "campaignName",   // the client
+  "mediaPartner",   // the station the roster groups by
+  "platform",       // which tactic column gets a tick
+  "startDate", "endDate",
+  "goal",           // the roster's impressions column
+  "budget", "contractValue",  // its budget column
+  "category",
+  "status",         // active / pending / off
+];
 function slimTeamCampaign(c){
   const out = {};
-  Object.keys(c||{}).forEach(k=>{ if(!TEAM_HEAVY_FIELDS.includes(k)) out[k]=c[k]; });
+  TEAM_KEEP_FIELDS.forEach(k=>{ const v=c&&c[k]; if(v!==undefined && v!==null && v!=="") out[k]=v; });
   return out;
 }
 
@@ -81,7 +96,8 @@ function ingestTeammateExport(raw, cmName, fileName, fileModifiedMs){
   const camps = Array.isArray(data.campaigns) ? data.campaigns : null;
   if(!camps) return {ok:false, error:"No campaigns found — is this a tracker export (↓ JSON), not a CSV or a report?"};
   const arch = Array.isArray(data.archive) ? data.archive : (Array.isArray(data.archived) ? data.archived : []);
-  const rems = Array.isArray(data.reminders) ? data.reminders : [];
+  // Reminders are NOT kept. They are somebody else's to-do list, they are the single biggest
+  // part of an export, and nothing in the roster reads them.
   // exportedAt is when THEY exported; loadedAt is when the Director pulled it in. Both matter:
   // the first tells you how stale their numbers are, the second how stale your copy is.
   // `exportDate` is the real field the tracker writes (verified against a live export) — the others
@@ -106,7 +122,7 @@ function ingestTeammateExport(raw, cmName, fileName, fileModifiedMs){
     loadedAt: new Date().toISOString(),
     campaigns: camps.map(slimTeamCampaign),
     archive: arch.map(slimTeamCampaign),
-    reminders: rems,
+    reminders: [],
   }};
 }
 
@@ -120,28 +136,22 @@ function assignmentAgeDays(asg, nowMs){
   return Math.floor(((nowMs||Date.now()) - t) / 864e5);
 }
 
-// What needs attention in a teammate's book, computed from their slimmed snapshot.
-// Kept to signals that survive slimming (no per-day history) and that a Director would actually act
-// on: work that's due, flights about to end, and lines that are live but reporting nothing.
-// `dismissed` is the tracker's "handled" flag on a reminder — there is no separate done field.
+// A teammate's book in headline form. Only what a roster snapshot can honestly support: how many
+// campaigns, how many live, and which flights are about to end.
+// It deliberately does NOT report reminders due or "live but reporting nothing" any more — those
+// needed their reminders and their delivery numbers, which are no longer kept. Computing them from
+// absent fields would have marked every live campaign as not delivering.
 function teamAttention(rec, todayISO){
   const camps = (rec && rec.campaigns) || [];
-  const rems  = (rec && rec.reminders) || [];
   const today = todayISO || new Date().toISOString().slice(0,10);
   const in7 = new Date(Date.parse(today) + 7*864e5).toISOString().slice(0,10);
   const live = c => { const s=String(c.status||"").toLowerCase(); return s!=="archived" && s!=="off" && s!=="paused" && s!=="pending"; };
-  const dueReminders = rems.filter(r => r && !r.dismissed && r.date && r.date <= today).length;
-  const endingSoon   = camps.filter(c => live(c) && c.endDate && c.endDate >= today && c.endDate <= in7).length;
-  // "Live but silent" — active, inside its flight, and nothing delivered. The same condition the
-  // Pacing "went dark" overlay flags, which is the one that quietly costs money.
-  const silent = camps.filter(c => live(c) && c.startDate && c.startDate <= today
-    && (!c.endDate || c.endDate >= today)
-    && !(parseFloat(c.impressions)>0) && !(parseFloat(c.spend)>0)).length;
+  const endingSoon = camps.filter(c => live(c) && c.endDate && c.endDate >= today && c.endDate <= in7).length;
   return {
     campaigns: camps.length,
     active: camps.filter(live).length,
-    dueReminders, endingSoon, silent,
-    total: dueReminders + endingSoon + silent,
+    endingSoon,
+    total: endingSoon,
   };
 }
 
@@ -282,7 +292,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/22/2026b";
+const APP_VERSION = "12/22/2026c";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -16378,193 +16388,7 @@ function snapStationName(incoming, campaigns){
   return raw;
 }
 
-// One manager's book, read-only. The team strip can only say "🔔 1 due"; this says WHICH, which is
-// the difference between knowing something is wrong and being able to cover for them.
-// Works for Austin's own book too, from the same props, so the view is uniform — he shouldn't have to
-// read his own numbers one way and everyone else's another.
-// Everything here comes from fields that SURVIVE slimming (name, platform, status, dates, delivered,
-// goal, note1, reminders). No charts or per-day history: those fields are stripped, and inventing a
-// number for them would be worse than leaving them out.
-function ManagerDrilldown({ name, campaigns=[], reminders=[], summary=null, month, exportedAt, isSelf=false, onClose=()=>{} }) {
-  const _l = _lm;
-  const [sort, setSort] = React.useState("attention");
-  const [q, setQ] = React.useState("");
-  const today = new Date().toISOString().slice(0,10);
-  const in7 = new Date(Date.parse(today) + 7*864e5).toISOString().slice(0,10);
-  const live = c => { const s=String(c.status||"").toLowerCase();
-    return s!=="archived" && s!=="off" && s!=="paused" && s!=="pending"; };
-
-  const rows = React.useMemo(()=> (campaigns||[]).map(c=>{
-    // Use the tracker's OWN pacing function, not a hand-rolled goal×elapsed. It clips the month
-    // window to the campaign's own start/end (a line starting the 5th or ending the 23rd paces
-    // against the days it actually runs), and it paces views and spend-paced lines on the right
-    // metric instead of assuming impressions. Rolling my own made a mid-month start look behind
-    // and would have shown a CPV line 0% forever.
-    const p = computeMonthlyPacing(c, {}, c.note1);
-    // computeMonthlyPacing returns NULL when a campaign has delivered nothing — right for the Pacing
-    // tab ("No data"), wrong here: a campaign sitting at zero is exactly what a director opening
-    // someone's book needs to see, and it would lose its goal and read "no goal". Fall back to the
-    // same goal the Pacing tab would have shown, on the same metric, and call the pace 0%.
-    const metric = pacingMetricFor(c.platform, c.dealType);
-    const rawDelivered = metric==="views" ? (parseInt(c.videoViews)||0)
-                       : metric==="spend" ? (parseFloat(c.spend)||0)
-                       : (parseInt(c.impressions)||0);
-    const goal = p ? (p.goal||0) : (effectiveMonthlyGoal(c) || 0);
-    const delivered = p ? (p.delivered||0) : rawDelivered;
-    const pace = p && p.ratio != null ? p.ratio*100 : (goal>0 ? 0 : null);
-    const inFlight = (!c.startDate || c.startDate <= today) && (!c.endDate || c.endDate >= today);
-    const dark = live(c) && inFlight && delivered === 0 && !(parseFloat(c.spend) > 0);
-    const ending = live(c) && c.endDate && c.endDate >= today && c.endDate <= in7;
-    const off = scheduledOffThisMonth(c);
-    // Severity drives the default order — a director opening someone's book wants the problems first.
-    const sev = dark ? 3 : (pace != null && pace < 70 ? 2 : (ending ? 1 : 0));
-    return { c, goal, delivered, pace, dark, ending, off, inFlight, sev, live:live(c),
-             unit: (p && p.unit) || (metric==="views"?"views":metric==="spend"?"$":"impr") };
-  }), [campaigns, today, in7]);
-
-  const filtered = React.useMemo(()=>{
-    const ql = q.trim().toLowerCase();
-    let r = ql ? rows.filter(x=>`${x.c.campaignName} ${x.c.mediaPartner} ${x.c.platform}`.toLowerCase().includes(ql)) : rows;
-    const by = {
-      attention: (a,b)=> b.sev-a.sev || (a.pace??999)-(b.pace??999),
-      pace:      (a,b)=> (a.pace??999)-(b.pace??999),
-      name:      (a,b)=> String(a.c.campaignName||"").localeCompare(String(b.c.campaignName||"")),
-      ending:    (a,b)=> String(a.c.endDate||"9999").localeCompare(String(b.c.endDate||"9999")),
-    }[sort];
-    return [...r].sort(by);
-  }, [rows, q, sort]);
-
-  const due = (reminders||[]).filter(r=> r && !r.dismissed && r.date && r.date <= today)
-                             .sort((a,b)=> String(a.date).localeCompare(String(b.date)));
-  const mSum = summary && summary.months && summary.months[month];
-  const money = n => (n<0?"-":"") + "$" + Math.abs(Math.round(n)).toLocaleString();
-  const txt = _l?"#0f172a":"#e2e8f0", sub = _l?"#64748b":"#7a9bbf";
-  const nameOf = id => { const c=(campaigns||[]).find(x=>String(x.id)===String(id)); return c?c.campaignName:null; };
-
-  return (
-    <div onClick={onClose} style={{position:"fixed",inset:0,zIndex:9000,background:"rgba(2,8,20,.72)",
-      display:"flex",alignItems:"flex-start",justifyContent:"center",padding:"38px 16px",overflowY:"auto"}}>
-      <div onClick={e=>e.stopPropagation()} style={{width:"min(1080px,100%)",borderRadius:12,padding:16,
-        background:_l?"#fff":"#0b1628",border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`}}>
-
-        <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:10}}>
-          <span style={{fontSize:15,fontWeight:800,color:txt}}>{name}{isSelf?" (you)":""}</span>
-          {!isSelf && (
-            <span title="A snapshot of their tracker. Nothing you do here changes their data — edits have to happen in their own tracker."
-              style={{fontSize:10,fontWeight:800,padding:"2px 8px",borderRadius:999,cursor:"help",
-                background:_l?"#eef2f7":"#13243d",color:sub}}>READ-ONLY SNAPSHOT</span>
-          )}
-          {!isSelf && exportedAt && (()=>{ const f=teamFreshness({exportedAt}, Date.now());
-            return <span style={{fontSize:10.5,fontWeight:700,
-              color: f.tone==="fresh"?"#22c55e":f.tone==="aging"?(_l?"#b45309":"#fbbf24"):"#ef4444"}}>
-              backed up {f.label}</span>; })()}
-          <span style={{flex:1}}/>
-          <button onClick={onClose} style={{border:"none",background:"transparent",cursor:"pointer",
-            fontSize:16,fontWeight:800,color:sub,padding:"0 4px"}} title="Close">✕</button>
-        </div>
-
-        {/* Their money for the focused month, in the same shape as the org panel. */}
-        <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:10}}>
-          {mSum ? [
-            ["REVENUE", money(mSum.revRealized!=null?mSum.revRealized:mSum.rev)],
-            ["MEDIA COST", money((mSum.spend||0)+(mSum.deviceFee||0))],
-            ["PROFIT", money(mSum.profit||0)],
-            ["MARGIN", (mSum.revRealized>0? ((mSum.profit/mSum.revRealized)*100).toFixed(1)+"%" : "—")],
-          ].map(([l,v])=>(
-            <div key={l} style={{flex:1,minWidth:110,padding:"7px 10px",borderRadius:8,
-              background:_l?"#f8fafc":"#0e1a2e",border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`}}>
-              <div style={{fontSize:9.5,fontWeight:700,color:sub}}>{l} · {month}</div>
-              <div style={{fontSize:15,fontWeight:800,color:l==="PROFIT"?((mSum.profit||0)>=0?"#22c55e":"#ef4444"):txt}}>{v}</div>
-            </div>
-          )) : (
-            <div style={{fontSize:11,color:sub,fontStyle:"italic",padding:"4px 0"}}>
-              No revenue figures in this backup{isSelf?"":" — they haven't opened their Revenue tab since it was added"}.
-            </div>
-          )}
-        </div>
-
-        {due.length>0 && (
-          <div style={{marginBottom:10,padding:"8px 11px",borderRadius:8,
-            background:_l?"#fef3c7":"#2a1f08",border:`1px solid ${_l?"#fde68a":"#78501040"}`}}>
-            <div style={{fontSize:11,fontWeight:800,color:_l?"#b45309":"#fbbf24",marginBottom:4}}>
-              🔔 {due.length} reminder{due.length!==1?"s":""} due or overdue
-            </div>
-            {due.slice(0,6).map((r,i)=>(
-              <div key={i} style={{fontSize:11,color:_l?"#334155":"#c7d9ea",lineHeight:1.65}}>
-                <b>{fmtDate(r.date)}</b> · {nameOf(r.campaignId) || "general"} — {r.note || r.type || "reminder"}
-              </div>
-            ))}
-            {due.length>6 && <div style={{fontSize:10.5,color:sub,marginTop:2}}>+{due.length-6} more</div>}
-          </div>
-        )}
-
-        <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginBottom:7}}>
-          <span style={{fontSize:11.5,fontWeight:700,color:txt}}>
-            {filtered.length} of {rows.length} campaign{rows.length!==1?"s":""}
-          </span>
-          <span style={{fontSize:10.5,color:sub}}>
-            {rows.filter(r=>r.dark).length} not delivering · {rows.filter(r=>r.pace!=null&&r.pace<70&&!r.dark).length} behind · {rows.filter(r=>r.ending).length} ending ≤7d
-          </span>
-          <span style={{flex:1}}/>
-          <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search campaign / partner…"
-            style={{width:190,padding:"4px 8px",fontSize:11,borderRadius:6,
-              border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,background:_l?"#fff":"#0e1a2e",color:txt}}/>
-          <select value={sort} onChange={e=>setSort(e.target.value)}
-            style={{padding:"4px 7px",fontSize:11,borderRadius:6,border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,
-              background:_l?"#fff":"#0e1a2e",color:txt}}>
-            <option value="attention">Needs attention</option>
-            <option value="pace">Worst pace</option>
-            <option value="ending">Ending soonest</option>
-            <option value="name">Name</option>
-          </select>
-        </div>
-
-        <div style={{maxHeight:"46vh",overflowY:"auto",borderTop:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`}}>
-          {filtered.map((r,i)=>{
-            const paceCol = r.pace==null ? sub : r.pace<70 ? "#ef4444" : r.pace>125 ? (_l?"#b45309":"#fbbf24") : "#22c55e";
-            return (
-              <div key={r.c.id||i} style={{display:"flex",alignItems:"center",gap:8,fontSize:11.5,padding:"4px 0",
-                color:_l?"#334155":"#c7d9ea",borderBottom:`1px solid ${_l?"#f1f5f9":"#101f36"}`,
-                opacity: r.live?1:0.55}}>
-                <span style={{width:7,height:7,borderRadius:999,flexShrink:0,
-                  background: r.dark?"#ef4444" : r.ending?(_l?"#b45309":"#fbbf24") : r.live?"#22c55e":"#64748b"}}/>
-                {/* FIXED widths, not minWidth: a long campaign name was pushing every number right,
-                    so no two rows' figures lined up. The name truncates and hovers instead. */}
-                <span style={{fontWeight:700,width:200,flexShrink:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}
-                  title={`${r.c.campaignName} — ${r.c.mediaPartner||"no partner"}`}>{r.c.campaignName}</span>
-                <span style={{width:50,flexShrink:0,color:sub}}>{r.c.platform}</span>
-                <span style={{width:62,flexShrink:0,color:sub,textTransform:"capitalize"}}>{r.c.status||"active"}</span>
-                <span style={{width:98,flexShrink:0,textAlign:"right"}}
-                  title={`${r.delivered.toLocaleString()} ${r.unit} delivered this month`}>
-                  {r.unit==="$" ? "$"+Math.round(r.delivered).toLocaleString() : r.delivered.toLocaleString()}
-                </span>
-                <span style={{width:96,flexShrink:0,textAlign:"right",color:sub}}>
-                  {r.off ? "off this mo" : r.goal>0
-                    ? `/ ${r.unit==="$" ? "$"+Math.round(r.goal).toLocaleString() : Math.round(r.goal).toLocaleString()}`
-                    : "no goal"}
-                </span>
-                <span style={{width:54,flexShrink:0,textAlign:"right",fontWeight:700,color:paceCol}}>
-                  {r.pace==null?"—":`${Math.round(r.pace)}%`}
-                </span>
-                <span style={{width:168,flexShrink:0,color:sub,fontSize:10.5,paddingLeft:10}}>
-                  {r.c.startDate?fmtDate(r.c.startDate):"?"} → {r.c.endDate?fmtDate(r.c.endDate):"open"}
-                </span>
-                <span style={{flex:1}}/>
-                {r.dark   && <span title="Inside its flight with no impressions or spend recorded" style={{fontSize:10,fontWeight:800,color:"#ef4444"}}>🌑 dark</span>}
-                {r.ending && <span title="Flight ends within 7 days" style={{fontSize:10,fontWeight:800,color:_l?"#b45309":"#fbbf24"}}>🏁 ending</span>}
-              </div>
-            );
-          })}
-          {!filtered.length && <div style={{fontSize:11,color:sub,fontStyle:"italic",padding:"8px 0"}}>Nothing matches.</div>}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// Org money — revenue, cost and margin across every manager, by manager and by vendor.
-// This is the piece that makes the roll-up a dashboard rather than a campaign list.
-function OrgMoneyPanel({ ownName="Me", team={}, month, months=[], onMonth=()=>{}, onOpenManager=()=>{} }) {
+function OrgMoneyPanel({ ownName="Me", team={}, month, months=[], onMonth=()=>{} }) {
   const _l = _lm;
   const own = React.useMemo(()=>{ try{ const s=localStorage.getItem(REVENUE_SUMMARY_KEY); return s?JSON.parse(s):null; }catch(e){ return null; } },[]);
   const data = React.useMemo(()=> orgMoney(ownName, own, team, month), [ownName, own, team, month]);
@@ -16651,13 +16475,10 @@ function OrgMoneyPanel({ ownName="Me", team={}, month, months=[], onMonth=()=>{}
 
       <div style={{display:"flex",flexDirection:"column",gap:3}}>
         {tab==="manager" ? data.perManager.map(p=>(
-          <div key={p.name} onClick={()=>onOpenManager(p.name)}
+          <div key={p.name}
             style={{display:"flex",alignItems:"center",gap:9,fontSize:11.5,color:_l?"#334155":"#c7d9ea",padding:"3px 0",
-            borderBottom:`1px solid ${_l?"#f1f5f9":"#101f36"}`,cursor:"pointer"}}
-            onMouseEnter={e=>e.currentTarget.style.background=_l?"#f1f5f9":"#0f1f36"}
-            onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
-            <span style={{fontWeight:700,minWidth:150,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}
-              title={p.name===ownName?"Open your own book":`Open ${p.name}'s book — campaigns, pacing and reminders`}>
+            borderBottom:`1px solid ${_l?"#f1f5f9":"#101f36"}`}}>
+            <span style={{fontWeight:700,minWidth:150,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
               {p.name}{p.name===ownName?" (you)":""}
             </span>
             {p.noData
@@ -16719,7 +16540,6 @@ function ReportsTabWrapper({ campaigns=[], archive=[], reminders=[] }) {
   const [directorMode] = React.useState(()=>{ try{ return localStorage.getItem(DIRECTOR_MODE_KEY)==="1"; }catch{ return false; } });
   const [team, setTeam] = React.useState(()=>loadTeamData());
   const [orgMonth, setOrgMonth] = React.useState(null);   // null = newest month any manager reports
-  const [drillCm, setDrillCm] = React.useState(null);     // manager whose book is open, null = none
   const selfName = React.useMemo(()=>{ try{ return localStorage.getItem(DIRECTOR_SELF_KEY) || loadUserName() || "Me"; }catch{ return "Me"; } },[]);
   // THE roll-up list. Computed for the VIEW only — never saved, never written back to STORAGE_KEY.
   const orgCampaigns = React.useMemo(
@@ -16744,24 +16564,7 @@ function ReportsTabWrapper({ campaigns=[], archive=[], reminders=[] }) {
         const ms = orgMoneyMonths(own, team);
         const month = orgMonth && ms.includes(orgMonth) ? orgMonth : defaultOrgMonth(ms, own, team);
         if(!month) return null;
-        // Resolve the clicked manager to a book. Austin's own row reads from the LIVE tracker (his
-        // real campaigns + reminders); a teammate's reads from their stored snapshot.
-        const key = drillCm && Object.keys(team).find(k=> ((team[k]&&team[k].cm)||k) === drillCm);
-        const rec = key ? team[key] : null;
-        const isSelf = !!drillCm && drillCm === selfName;
-        return (<>
-          <OrgMoneyPanel ownName={selfName} team={team} month={month} months={ms}
-            onMonth={setOrgMonth} onOpenManager={setDrillCm}/>
-          {drillCm && (isSelf || rec) && (
-            <ManagerDrilldown
-              name={drillCm} isSelf={isSelf} month={month}
-              campaigns={isSelf ? campaigns : (rec.campaigns||[])}
-              reminders={isSelf ? (reminders||[]) : (rec.reminders||[])}
-              summary={isSelf ? own : rec.revenueSummary}
-              exportedAt={isSelf ? null : rec.exportedAt}
-              onClose={()=>setDrillCm(null)}/>
-          )}
-        </>);
+        return <OrgMoneyPanel ownName={selfName} team={team} month={month} months={ms} onMonth={setOrgMonth}/>;
       })()}
       {view==="overview" ? <OrgMatrixView campaigns={orgCampaigns}/> : <ReportingDashboard campaigns={campaigns} archive={archive}/>}
     </div>
@@ -26277,10 +26080,6 @@ function TeamAttentionStrip({ lightMode=false }) {
             <span style={{color:lightMode?"#64748b":"#7a9bbf",minWidth:96,fontVariantNumeric:"tabular-nums"}}>
               {r.a.active.toLocaleString()} live
             </span>
-            {r.a.dueReminders>0 && <span title={`${r.a.dueReminders} reminder${r.a.dueReminders!==1?"s":""} due today or overdue in ${r.cm}'s tracker`}
-              style={{fontWeight:700,color:lightMode?"#b45309":"#fbbf24",cursor:"help"}}>🔔 {r.a.dueReminders} due</span>}
-            {r.a.silent>0 && <span title={`${r.a.silent} campaign${r.a.silent!==1?"s":""} inside its flight with no impressions or spend recorded`}
-              style={{fontWeight:700,color:"#ef4444",cursor:"help"}}>🌑 {r.a.silent} not delivering</span>}
             {r.a.endingSoon>0 && <span title={`${r.a.endingSoon} flight${r.a.endingSoon!==1?"s":""} ending within 7 days`}
               style={{fontWeight:700,color:lightMode?"#0891b2":"#00d9ff",cursor:"help"}}>🏁 {r.a.endingSoon} ending</span>}
             {r.a.total===0 && <span style={{color:lightMode?"#94a3b8":"#64748b"}}>clear</span>}
