@@ -292,7 +292,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/22/2026f";
+const APP_VERSION = "12/22/2026g";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -28824,6 +28824,13 @@ function AppInner() {
     TIMEZONE_KEY,                          // tracker time zone
     "qci-ignored-names",                   // QCI ignore list
     PARTNER_ABBR_KEY,                      // (alias of partner-abbr constant, in case it differs)
+    // Org Overview work. This is hand-entered reporting data that exists NOWHERE else — not on the
+    // campaign records, so a restore without it silently loses every category, note and preference
+    // while the campaigns themselves come back looking complete.
+    "reports-overview-meta",               // per-row category, campaign manager, notes
+    "reports-cat-list",                    // the category list (added/removed options)
+    "reports-cm-list",                     // the campaign-manager name list
+    "reports-partner-prefs",               // per-station client preferences
   ];
   const buildBackupPayload = () => {
     const _read = (k) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch { return null; } };
