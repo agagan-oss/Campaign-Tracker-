@@ -292,7 +292,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/22/2026e";
+const APP_VERSION = "12/22/2026f";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -15540,6 +15540,48 @@ function CmPicker({ value, options, onSelect, onAdd, onRemove, color=null }) {
   );
 }
 
+// ── Category from the client name ──────────────────────────────────────────────────────────────
+// Campaigns carry no website (the IO only has one in its LinkedIn block, and none of the real
+// book has it), so there is no URL to read an industry off. The client NAME is what's actually
+// there, and on the real 93 clients it settles 81% of them.
+//
+// Two kinds of key. STEMS match as a prefix, so "chiropract" catches "Chiropractic" and "realt"
+// catches "Realty"/"Realtors" — the trailing-boundary version of this missed both. WORDS must be
+// a whole word, for short tokens like "car", "spa", "inn" that would otherwise fire inside
+// "Carpet", "Spackle" or "Inns...". Order matters: the first category that matches wins, so the
+// specific lists sit above the catch-all "Services".
+const CATEGORY_RULES = [
+ ["Health Care", {s:["dental","dentist","orthodont","medical","health","clinic","hospital","physician","surger","pediatric","cardio","derma","optical","optometr","hearing","audiolog","chiropract","pharmac","wellness","nursing","hospice","veterinar","counsel","rehab","oncolog","urolog","ortho","therap","allerg","podiatr","obgyn"],w:["care","doctor","md","vet","eye care","urgent care","physical therapy","mental health"]}],
+ ["Banking & Finance", {s:["bank","credit union","financial","finance","insur","invest","wealth","mortgage","lending","account","advisor","capital","annuit","retirement"],w:["fcu","cu","loan","loans","tax","taxes","cpa","trust","savings"]}],
+ ["Education", {s:["school","academy","college","universit","institute","education","learning","tutor","montessori","preschool","daycare","childcare","training","campus","student","seminar","lutheran","catholic","christian","prep"],w:["k-12","k12","grad","mba"]}],
+ ["Food", {s:["restaurant","kitchen","cafe","coffee","baker","bakeshop","bistro","pizza","burger","barbecue","brewer","brewing","winer","vineyard","distill","eater","cater","steakhouse","seafood","creamer","donut","doughnut","chocolat","grocer","supermarket","dairy","orchard","chinese","mexican","italian","thai","sushi"],w:["grill","diner","taco","tacos","bbq","deli","pub","bar","food","farm","farms","candy","poke","ice cream","juice"]}],
+ ["Home Improvement", {s:["roofing","plumb","hvac","heating","cooling","air condition","electric","contractor","construct","remodel","renovat","siding","flooring","carpet","painting","landscap","fencing","exterminat","basement","foundation","gutter","insulation","masonry","restoration","cleaning","septic","excavat","builder","window","cabinet","countertop","water condition","culligan","shade","blinds","awning"],w:["roof","lawn","tree service","fence","pest","garage","solar","pool","deck","concrete","handyman","maid","doors","shutters"]}],
+ ["Retail & Shopping", {s:["furniture","mattress","jewel","boutique","outfitter","apparel","clothing","footwear","appliance","electronic","hardware","suppl","antique","florist","floral","flower","nurser","garden center","liquor","consign","warehouse","fashion","mercantile","depot"],w:["shoes","outlet","mall","store","shop","shopping","retail","gifts","gift","pawn","thrift","co-op","coop"]}],
+ // "auto" is a WORD, not a stem: as a stem it swallowed "Automation" and filed an industrial
+ // company under car dealerships. The real auto words people use are spelled out below.
+ ["Auto & Transportation", {s:["automotive","autobody","auto group","auto sales","auto center","motor","chevrolet","chevy","toyota","honda","nissan","hyundai","subaru","dealership","collision","transmission","powersport","motorcycle","trailer","towing","airline","aviation","freight","truck","implement"],w:["auto","car","cars","ford","kia","jeep","dodge","ram","buick","gmc","cadillac","mazda","vw","bmw","audi","lexus","tire","tires","body shop","rv","marine","harley","transit","airport"]}],
+ ["Law", {s:["lawyer","attorney","litigat","advocat"],w:["law","legal","llp","injury","accident","defense","esq"]}],
+ ["Real Estate", {s:["realt","real estate","propert","apartment","rental","leasing","residence","estate","developer","brokerage","lifescape"],w:["homes","home","living","land"]}],
+ ["Beauty", {s:["salon","barber","cosmetic","skincare","skin care","tanning","massage","aesthetic"],w:["spa","hair","nails","beauty","lash","brow","botox","med spa"]}],
+ ["Sports & Outdoor", {s:["fitness","crossfit","yoga","pilates","athletic","golf","outdoor","hunting","fishing","camping","marina","cycling","climbing","martial arts","recreation","sporting"],w:["gym","sports","sport","ski","snow","bike","dance","swim","hockey","soccer","baseball","basketball","football","stadium","arena"]}],
+ ["Arts & Entertainment", {s:["theat","cinema","museum","galler","music","concert","festival","casino","entertainment","tourism","resort","hotel","motel","bowling","amusement","aquarium","wedding","photograph","lodge"],w:["arts","art","events","event","inn","zoo","park","parks","studio","visit"]}],
+ ["Technology", {s:["technolog","software","digital","cyber","computer","web design","hosting","telecom","wireless","broadband","internet","communications","fiber","network"],w:["tech","data","it services"]}],
+ ["Non-Profit & Organization", {s:["foundation","charit","non-profit","nonprofit","ministr","church","parish","synagogue","associat","societ","coalition","alliance","chamber of commerce","habitat","food bank","shelter","rescue","humane","salvation army","redeemer","diocese","united way","village"],w:["ymca","rotary","lions club","community","council","mission"]}],
+ ["Services", {s:["service","solution","agency","consult","staffing","employment","recruit","moving","storage","logistic","shipping","printing","security","funeral","cremation","laundry","dry clean","travel","utilit","energy","propane","recycl","disposal"],w:["signs","sign","waste","print"]}],
+];
+function guessCategory(name){
+  let raw = String(name||"");
+  if(!raw.trim()) return null;
+  // Split camelCase so a squashed brand ("ReliaHealth", "NewAldaya") still exposes its words.
+  raw = raw.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+  const low = " " + raw.toLowerCase().replace(/[^a-z0-9&\- ]/g," ").replace(/\s+/g," ").trim() + " ";
+  for(const [cat,{s,w}] of CATEGORY_RULES){
+    if(s.some(k=>low.includes(" "+k))) return cat;
+    if(w.some(k=>low.includes(" "+k+" "))) return cat;
+  }
+  return null;   // an unguessable brand name — left blank rather than filed under "Misc"
+}
+
 // Category picker for the Org Overview — a colored chip button + a DARK popover menu that matches the
 // tracker (native <select> option lists render on a white system background, so light text was invisible).
 function CatPicker({ value, options, colorOf, onSelect, onAdd, onRemove }) {
@@ -15657,6 +15699,9 @@ function PrefsPopover({ value, onSave, label, accent="#f59e0b" }) {
 // with the parent snapshot-sync — this view renders whatever campaign list it's handed, so it lights up
 // org-wide the moment that's wired.
 function OrgMatrixView({ campaigns=[] }) {
+  // Own confirm dialog: the app's lives in the root component and isn't threaded down here, and
+  // without it a bare confirm() falls through to the browser's native one.
+  const { confirm, dialog: confirmDialog, onResolve: onConfirmResolve } = useConfirm();
   const cmName = loadUserName() || "—";
   const [q, setQ] = React.useState("");
   const [inclArchived, setInclArchived] = React.useState(false);
@@ -15854,6 +15899,7 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
   };
   return (
     <div>
+      <ConfirmDialog dialog={confirmDialog} onResolve={onConfirmResolve}/>
       {/* Controls */}
       <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:12}}>
         <div style={{fontSize:18,fontWeight:800,color:txt}}>📊 Org Overview</div>
@@ -15878,6 +15924,40 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
             <button key={k} onClick={()=>setMetric(k)} style={{padding:"7px 11px",fontSize:11.5,fontWeight:700,border:"none",cursor:"pointer",background:metric===k?(_lm?"#dbeafe":"#0a2540"):"transparent",color:metric===k?(_lm?"#1d4ed8":"#00d9ff"):txtS}}>{l}</button>
           ))}
         </div>
+        {/* Fills ONLY blank categories, never touches one that's already set — these feed the
+            director's reporting, so a keyword guess must not quietly overwrite a human's answer.
+            Unguessable names stay blank rather than being filed under "Misc", which would look
+            decided when it isn't. */}
+        {(()=>{
+          const blanks = [];
+          partnersSorted.forEach(p=>Object.keys(byPartner[p]).forEach(n=>{
+            const k = noteKey(p,n);
+            const cur = metaOf(k).category ?? (byPartner[p][n].category||"");
+            if(!String(cur).trim()){ const g = guessCategory(n); if(g) blanks.push([k,g]); }
+          }));
+          if(!blanks.length) return null;
+          const apply = async ()=>{
+            const counts = {};
+            blanks.forEach(([,g])=>{ counts[g]=(counts[g]||0)+1; });
+            const lines = Object.entries(counts).sort((a,b)=>b[1]-a[1]).map(([c,n])=>`  ${n} × ${c}`).join("\n");
+            if(!await confirm({ title:`Fill in ${blanks.length} blank categor${blanks.length!==1?"ies":"y"}?`,
+              message:`Guessed from the client name:\n\n${lines}\n\nCategories you've already set are left alone. Change any of them with the chip in the Category column.`,
+              confirmLabel:"Fill them in" })) return;
+            setOvMeta(prev=>{
+              const next = {...prev};
+              blanks.forEach(([k,g])=>{ next[k] = {...(next[k]||{}), category:g}; });
+              try{ localStorage.setItem("reports-overview-meta", JSON.stringify(next)); }catch{}
+              return next;
+            });
+          };
+          return (
+            <button onClick={apply} title={`Guess a category from the client name for the ${blanks.length} campaign(s) that have none. Never changes one you've already set.`}
+              style={{padding:"7px 11px",fontSize:11.5,fontWeight:700,borderRadius:7,cursor:"pointer",whiteSpace:"nowrap",
+                background:"transparent",border:`1px solid ${cardBd}`,color:txtS}}>
+              🏷 Fill {blanks.length} categor{blanks.length!==1?"ies":"y"}
+            </button>
+          );
+        })()}
         <button onClick={()=>setNewOnly(v=>!v)}
           title={`Show only campaigns added in the last ${NEW_DAYS} days. "Added" is when the campaign was created in a tracker, not when its flight starts.`}
           style={{padding:"7px 11px",fontSize:11.5,fontWeight:newOnly?800:600,borderRadius:7,cursor:"pointer",whiteSpace:"nowrap",
