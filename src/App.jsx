@@ -243,9 +243,19 @@ function teamFreshness(rec, nowMs){
 // export is by definition theirs. `_cmReadOnly` marks rows that must never be edited.
 function mergedOrgCampaigns(ownCampaigns, ownName, teamData){
   const out = (ownCampaigns||[]).map(c=>({ ...c, _cm: ownName || "Me" }));
+  // Skip anything already present from THIS tracker. The Director connects the PARENT backup folder,
+  // which contains his own subfolder, so his own export is loaded as a "teammate" every single time —
+  // without this every one of his campaigns is counted twice and every org figure (station counts,
+  // revenue, profit) silently doubles. Campaign ids are unique per tracker, so an id already held
+  // locally means it IS the local one, and the live copy wins over the backup's snapshot of it.
+  const seen = new Set((ownCampaigns||[]).map(c=>c.id).filter(id=>id!=null));
   Object.keys(teamData||{}).forEach(cm=>{
     const rec = teamData[cm];
-    (rec && rec.campaigns || []).forEach(c=>{ out.push({ ...c, _cm: rec.cm || cm, _cmReadOnly:true }); });
+    (rec && rec.campaigns || []).forEach(c=>{
+      if(c.id != null && seen.has(c.id)) return;
+      if(c.id != null) seen.add(c.id);          // also guards the same file loaded under two managers
+      out.push({ ...c, _cm: rec.cm || cm, _cmReadOnly:true });
+    });
   });
   return out;
 }
@@ -285,7 +295,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/20/2026f";
+const APP_VERSION = "12/22/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -16301,53 +16311,6 @@ function defaultOrgMonth(months, own, team){
   return months.find(hasMoney) || months[0];
 }
 
-// Build the ownership map used for routing a new IO: who already runs this station / this client.
-// Pure, so it can be checked without the UI. Counts ALL campaigns, not just live ones — a manager who
-// ran WVR last season still owns that relationship, and that's exactly what decides where the next
-// IO goes. `live` is reported alongside so a dormant relationship is still visible as dormant.
-function ownershipMap(orgCampaigns){
-  const station = {}, client = {}, manager = {};
-  const today = new Date().toISOString().slice(0,10);
-  const isLive = c => { const s=String(c.status||"").toLowerCase();
-    if(s==="archived"||s==="off"||s==="paused") return false;
-    if(c.endDate && c.endDate < today) return false;
-    return true; };
-  (orgCampaigns||[]).forEach(c=>{
-    const cm = c._cm || "—";
-    const st = (c.mediaPartner||"").trim();
-    const cl = (c.campaignName||"").trim();
-    const bump = (bag, key)=>{
-      if(!key) return;
-      const e = bag[key] || (bag[key] = { name:key, total:0, live:0, byCm:{} });
-      e.total++; if(isLive(c)) e.live++;
-      const m = e.byCm[cm] || (e.byCm[cm] = { total:0, live:0 });
-      m.total++; if(isLive(c)) m.live++;
-    };
-    bump(station, st); bump(client, cl);
-    const mg = manager[cm] || (manager[cm] = { name:cm, total:0, live:0, stations:{}, clients:new Set() });
-    mg.total++; if(isLive(c)) mg.live++;
-    if(st){ const s = mg.stations[st] || (mg.stations[st] = {total:0, live:0}); s.total++; if(isLive(c)) s.live++; }
-    if(cl) mg.clients.add(cl);
-  });
-  const shape = bag => Object.values(bag).map(e=>{
-    const cms = Object.keys(e.byCm).sort((a,b)=> e.byCm[b].total - e.byCm[a].total);
-    return { ...e, cms, owner: cms[0] || null, shared: cms.length > 1 };
-  }).sort((a,b)=> b.live - a.live || b.total - a.total || a.name.localeCompare(b.name));
-  return {
-    stations: shape(station),
-    clients:  shape(client),
-    managers: Object.values(manager).map(m=>({ ...m, clientCount:m.clients.size,
-        stationList: Object.keys(m.stations).sort((a,b)=> m.stations[b].total - m.stations[a].total) }))
-      .sort((a,b)=> b.live - a.live),
-  };
-}
-
-// Station names drift — the same station gets typed four different ways over a year, and a routing
-// map built on the raw strings then splits one relationship across four rows and answers "who runs
-// this?" wrong. Real example from the live tracker: KWWL appears as "Allen Media Broadcasting - KWWL
-// Waterloo", "- KWWL", "- KWWL - Waterloo" and "-KWWL", 40 campaigns split four ways.
-// This only FLAGS likely duplicates; it never merges them. Merging on a guess would quietly
-// re-attribute a station to the wrong manager, which is worse than the split it fixes.
 // A US broadcast call sign: K or W followed by 2–3 more letters, standing alone — "KITV", "WAOW".
 // Matched CASE-SENSITIVELY against the original string, which matters more than it looks: upper-casing
 // first makes "West Virginia Radio" yield a call sign of "WEST", and "Compass TK"/"Work"/"Wine" the
@@ -16382,203 +16345,6 @@ function snapStationName(incoming, campaigns){
     if(same.length) return same[0];
   }
   return raw;
-}
-
-function duplicateStations(stations){
-  const groups = {};
-  const push = (key, s) => { (groups[key] = groups[key] || []).push(s); };
-  stations.forEach(s=>{
-    const cs = stationCallSign(s.name);
-    if(cs) push("call:"+cs, s);
-  });
-  const out = [];
-  Object.keys(groups).forEach(k=>{
-    const g = groups[k];
-    if(g.length > 1) out.push({ key:k.slice(5), kind:"call sign", members:g });
-  });
-  // Second, weaker signal: one name wholly contains another ("Carter Media" ⊂ "Carter Media Works").
-  // Lower confidence on purpose — those can legitimately be different companies.
-  const norm = x => String(x).toLowerCase().replace(/[^a-z0-9 ]/g," ").replace(/\s+/g," ").trim();
-  const seen = new Set(out.flatMap(o=>o.members.map(m=>m.name)));
-  stations.forEach(a=> stations.forEach(b=>{
-    if(a===b || seen.has(a.name) || seen.has(b.name)) return;
-    const na=norm(a.name), nb=norm(b.name);
-    if(na.length < 5 || nb.length < 5 || na===nb) return;
-    if(nb.startsWith(na+" ")){
-      const ex = out.find(o=>o.kind==="similar name" && o.members.includes(a));
-      if(ex){ if(!ex.members.includes(b)) ex.members.push(b); }
-      else out.push({ key:a.name, kind:"similar name", members:[a,b] });
-    }
-  }));
-  return out.sort((x,y)=> y.members.reduce((s,m)=>s+m.total,0) - x.members.reduce((s,m)=>s+m.total,0));
-}
-
-// "An IO just landed — who gets it?" That is the whole job this panel does. It is NOT a chase list:
-// Austin assigns the IO, the CM drops it into their own tracker, and the only thing he needs back is
-// a picture of who already holds which station and which client, so the next one routes the same way
-// (Nash always takes WVR; a repeat client goes back to whoever already runs them).
-function WhoRunsWhatPanel({ orgCampaigns=[], ownName="Me", onMergeStations=null }) {
-  const _l = _lm;
-  const [tab, setTab] = React.useState("station");
-  const [q, setQ] = React.useState("");
-  const map = React.useMemo(()=> ownershipMap(orgCampaigns), [orgCampaigns]);
-  const dupes = React.useMemo(()=> duplicateStations(map.stations), [map]);
-  const txt = _l?"#0f172a":"#e2e8f0", sub = _l?"#64748b":"#7a9bbf", warn = _l?"#b45309":"#fbbf24";
-
-  const ql = q.trim().toLowerCase();
-  // The lookup is the point: when the box has text, answer the routing question across BOTH
-  // dimensions at once, because an IO names a station and a client and either may be the known one.
-  const hits = React.useMemo(()=>{
-    if(ql.length < 2) return null;
-    const m = (list,kind)=> list.filter(e=>e.name.toLowerCase().includes(ql)).slice(0,6).map(e=>({...e,kind}));
-    return [...m(map.stations,"station"), ...m(map.clients,"client")];
-  }, [ql, map]);
-
-  // Which rows are variant spellings of one station, and what each should merge INTO. The warning
-  // strip that used to sit above the table said the same thing the rows already say, so the flag now
-  // lives ON the row it's about and the table itself carries sort + search.
-  const dupeOf = React.useMemo(()=>{
-    const m = {};
-    dupes.filter(d=>d.kind==="call sign").forEach(d=>{
-      const ranked = [...d.members].sort((a,b)=>b.total-a.total);
-      const target = ranked[0];
-      ranked.forEach((mem,i)=>{ m[mem.name] = { key:d.key, target:target.name, isTarget:i===0,
-        others:ranked.filter(x=>x.name!==target.name).map(x=>x.name), count:d.members.length }; });
-    });
-    return m;
-  }, [dupes]);
-
-  const [sortBy, setSortBy] = React.useState("live");   // live | name | manager
-  const [sortDir, setSortDir] = React.useState("desc");
-  const sortOn = (k)=>{ if(sortBy===k) setSortDir(d=>d==="asc"?"desc":"asc"); else { setSortBy(k); setSortDir(k==="name"?"asc":"desc"); } };
-  const arrow = (k)=> sortBy!==k ? "" : (sortDir==="asc" ? " ↑" : " ↓");
-
-  const list = tab==="station" ? map.stations : map.clients;
-  const shown = React.useMemo(()=>{
-    const base = ql ? list.filter(e=>e.name.toLowerCase().includes(ql)) : [...list];
-    const dir = sortDir==="asc" ? 1 : -1;
-    const key = e => sortBy==="name" ? e.name.toLowerCase()
-               : sortBy==="manager" ? (e.shared ? "~shared" : (e.owner||"").toLowerCase())
-               : e.live;
-    return base.sort((a,b)=>{ const x=key(a), y=key(b);
-      if(x<y) return -1*dir; if(x>y) return 1*dir;
-      return a.name.localeCompare(b.name); });
-  }, [list, ql, sortBy, sortDir]);
-
-  const who = e => e.shared
-    ? e.cms.map(c=>`${c} (${e.byCm[c].total})`).join(" · ")
-    : (e.owner || "—");
-
-  return (
-    <div style={{border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`,borderRadius:10,padding:12,marginBottom:14,
-      background:_l?"#f8fafc":"#0b1628"}}>
-      <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:9}}>
-        <span style={{fontSize:12.5,fontWeight:800,color:txt}}>🗂 Who runs what</span>
-        <span style={{fontSize:11,color:sub}}>
-          {map.stations.length} stations · {map.clients.length} clients · {map.managers.length} managers
-        </span>
-        <span style={{flex:1}}/>
-        <input value={q} onChange={e=>setQ(e.target.value)}
-          placeholder="New IO for… (station or client)"
-          style={{width:240,padding:"5px 9px",fontSize:11.5,borderRadius:6,
-            border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,background:_l?"#fff":"#0e1a2e",color:txt}}/>
-        {["station","client","manager"].map(k=>(
-          <button key={k} onClick={()=>setTab(k)}
-            style={{padding:"3px 10px",fontSize:11,fontWeight:tab===k?800:600,borderRadius:6,
-              border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`,cursor:"pointer",
-              background: tab===k ? (_l?"#dbeafe":"#0a2540") : "transparent",
-              color: tab===k ? (_l?"#1d4ed8":"#00d9ff") : sub}}>By {k}</button>
-        ))}
-      </div>
-
-      {/* The answer, up front. A miss is as useful as a hit: nobody owns it, so it's free to assign. */}
-      {hits && (
-        <div style={{marginBottom:10,padding:"8px 11px",borderRadius:8,
-          background:_l?"#eff6ff":"#0a1f33",border:`1px solid ${_l?"#bfdbfe":"#1e3a5f"}`}}>
-          {hits.length ? (<>
-            <div style={{fontSize:10.5,fontWeight:800,color:sub,marginBottom:3}}>GOES TO</div>
-            {hits.map((e,i)=>(
-              <div key={i} style={{fontSize:11.5,color:_l?"#334155":"#c7d9ea",lineHeight:1.7}}>
-                <span style={{fontSize:9.5,fontWeight:800,color:sub,marginRight:6}}>{e.kind.toUpperCase()}</span>
-                <b>{e.name}</b> → <b style={{color:e.shared?warn:(_l?"#1d4ed8":"#00d9ff")}}>{who(e)}</b>
-                <span style={{color:sub}}> · {e.live} live of {e.total}</span>
-                {e.shared && <span style={{color:warn}}> · split between managers</span>}
-              </div>
-            ))}
-          </>) : (
-            <div style={{fontSize:11.5,color:_l?"#334155":"#c7d9ea"}}>
-              <b>No one runs “{q.trim()}” yet</b> <span style={{color:sub}}>— new relationship, assign it to whoever has room.</span>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Sortable header — the table IS the list of stations, so sorting and searching belong here
-          rather than in a summary panel above repeating the same rows. */}
-      {tab!=="manager" && (
-        <div style={{display:"flex",gap:9,fontSize:9.5,fontWeight:800,color:sub,letterSpacing:.3,
-          padding:"0 0 4px",borderBottom:`1px solid ${_l?"#e2e8f0":"#17304f"}`,marginBottom:2}}>
-          <span onClick={()=>sortOn("name")} style={{width:230,flexShrink:0,cursor:"pointer",userSelect:"none"}}
-            title="Sort by name">{tab==="station"?"STATION":"CLIENT"}{arrow("name")}</span>
-          <span onClick={()=>sortOn("manager")} style={{width:200,flexShrink:0,cursor:"pointer",userSelect:"none"}}
-            title="Sort by manager">MANAGER{arrow("manager")}</span>
-          <span onClick={()=>sortOn("live")} style={{cursor:"pointer",userSelect:"none"}}
-            title="Sort by how many are live">LIVE{arrow("live")}</span>
-        </div>
-      )}
-
-      <div style={{maxHeight:230,overflowY:"auto"}}>
-        {tab==="manager" ? map.managers.map(m=>(
-          <div key={m.name} style={{display:"flex",gap:9,fontSize:11.5,padding:"4px 0",alignItems:"baseline",
-            color:_l?"#334155":"#c7d9ea",borderBottom:`1px solid ${_l?"#f1f5f9":"#101f36"}`}}>
-            <span style={{fontWeight:700,width:150,flexShrink:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
-              {m.name}{m.name===ownName?" (you)":""}
-            </span>
-            <span style={{width:118,flexShrink:0,color:sub}}>{m.live} live · {m.clientCount} clients</span>
-            <span style={{color:sub,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}
-              title={m.stationList.join(", ")}>{m.stationList.join(" · ") || "no stations"}</span>
-          </div>
-        )) : shown.map(e=>{
-          const dup = tab==="station" ? dupeOf[e.name] : null;
-          return (
-          <div key={e.name} style={{display:"flex",gap:9,fontSize:11.5,padding:"4px 0",alignItems:"baseline",
-            color:_l?"#334155":"#c7d9ea",borderBottom:`1px solid ${_l?"#f1f5f9":"#101f36"}`}}>
-            <span style={{fontWeight:700,width:230,flexShrink:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}
-              title={e.name}>
-              {dup && <span style={{color:warn,marginRight:4}}
-                title={`${e.name} is one of ${dup.count} spellings of ${dup.key}. Split spellings make "who runs ${dup.key}?" have ${dup.count} answers.`}>⚠</span>}
-              {e.name}
-            </span>
-            <span style={{width:200,flexShrink:0,fontWeight:700,color:e.shared?warn:txt,
-              overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}} title={who(e)}>
-              {e.shared && "⚠ "}{who(e)}
-            </span>
-            <span style={{color:sub}}>{e.live} live of {e.total}</span>
-            {/* The fix sits on the winning row only — one button per real station, not one per variant,
-                so there's no question which name survives. */}
-            {dup && dup.isTarget && onMergeStations && (
-              <button onClick={()=>onMergeStations(dup.others, e.name, 0)}
-                title={`Fold ${dup.others.map(n=>`“${n}”`).join(" and ")} into this spelling. You'll see the exact campaign count before anything is saved.`}
-                style={{marginLeft:"auto",flexShrink:0,fontSize:9.5,fontWeight:800,padding:"1px 7px",borderRadius:5,
-                  cursor:"pointer",background:"transparent",color:warn,border:`1px solid ${warn}66`}}>
-                Merge {dup.count} spellings
-              </button>
-            )}
-          </div>
-          );
-        })}
-        {tab!=="manager" && !shown.length && (
-          <div style={{fontSize:11,color:sub,fontStyle:"italic",padding:"6px 0"}}>
-            {/* A client name searched on the station tab (or vice versa) IS found — by the answer box
-                above. A bare "Nothing matches" under a correct answer reads like a contradiction. */}
-            {hits && hits.length
-              ? `No ${tab}s match “${q.trim()}” — the match above is a ${hits[0].kind}.`
-              : "Nothing matches."}
-          </div>
-        )}
-      </div>
-    </div>
-  );
 }
 
 // One manager's book, read-only. The team strip can only say "🔔 1 due"; this says WHICH, which is
@@ -16986,7 +16752,7 @@ function AssignmentsPanel({ ownCampaigns=[], ownName="Me", team={}, cmOptions=[]
 }
 
 // Reports tab shell — toggles between the director's Org Overview matrix and the per-client Report Builder.
-function ReportsTabWrapper({ campaigns=[], archive=[], reminders=[], onMergeStations=null }) {
+function ReportsTabWrapper({ campaigns=[], archive=[], reminders=[] }) {
   const [view, setView] = React.useState(()=>{ try{ return localStorage.getItem("reports-view") || "overview"; }catch{ return "overview"; } });
   const setV = (v)=>{ setView(v); try{ localStorage.setItem("reports-view", v); }catch{} };
   // Director mode is per-person and per-browser: a CM who opens the same URL never sees any of this.
@@ -17037,9 +16803,6 @@ function ReportsTabWrapper({ campaigns=[], archive=[], reminders=[], onMergeStat
           )}
         </>);
       })()}
-      {directorMode && view==="overview" && (
-        <WhoRunsWhatPanel orgCampaigns={orgCampaigns} ownName={selfName} onMergeStations={onMergeStations}/>
-      )}
       {directorMode && view==="overview" && (
         <AssignmentsPanel ownCampaigns={campaigns} ownName={selfName} team={team}
           cmOptions={Object.keys(team).sort()}/>
@@ -28344,39 +28107,6 @@ function AppInner() {
     });
   }
 
-  // Merge several spellings of one station into the spelling already on the most campaigns. Touches
-  // ONLY this person's own campaigns and archive — a teammate's roll-up snapshot is read-only, so a
-  // Director merging here can never edit somebody else's book. Shows the exact count and the exact
-  // names first; one activity-log entry records it so the Activity tab can show what happened.
-  async function handleMergeStations(fromNames, toName, movingCount) {
-    const from = (fromNames||[]).filter(n=>n && n!==toName);
-    if(!from.length || !toName) return;
-    const hits   = campaigns.filter(c=>from.includes((c.mediaPartner||"").trim()));
-    const arcHits = (archive||[]).filter(c=>from.includes((c.mediaPartner||"").trim()));
-    const total = hits.length + arcHits.length;
-    if(!total){
-      await confirm({ title:"Nothing to merge", okOnly:true,
-        message:`Those spellings aren't on any of your own campaigns — they may belong to a teammate's tracker, which this never edits.` });
-      return;
-    }
-    const ok = await confirm({
-      title: `Merge into “${toName}”?`,
-      confirmLabel: `Rename ${total}`,
-      message: `${from.map(f=>`“${f}”`).join(" and ")} → “${toName}”\n\n`
-        + `${hits.length} active campaign${hits.length!==1?"s":""}`
-        + `${arcHits.length?` and ${arcHits.length} archived`:""} will have their station renamed. `
-        + `Nothing else changes — no goals, dates, spend or revenue are touched, and a teammate's campaigns are never edited.\n\n`
-        + `Export a backup first if you want a restore point.`
-    });
-    if(!ok) return;
-    const fix = c => from.includes((c.mediaPartner||"").trim()) ? { ...c, mediaPartner: toName } : c;
-    setCampaigns(cs => cs.map(fix));
-    if(arcHits.length) setArchive(as => (as||[]).map(fix));
-    addLog({ type:"edited", campaignName:`${total} campaigns`, partner:toName, platform:"—",
-      detail:`Merged station ${from.map(f=>`“${f}”`).join(" + ")} into “${toName}”`,
-      campaignId:null, prevSnapshot:null });
-  }
-
   function handleExtend(updatedCampaign) {
     setCampaigns(cs => cs.map(c => c.id === updatedCampaign.id ? updatedCampaign : c));
     addLog({type:"edited",campaignName:updatedCampaign.campaignName,partner:updatedCampaign.mediaPartner,
@@ -30494,7 +30224,7 @@ function AppInner() {
               addLog({type:"checked", campaignName: campaigns.find(c=>c.id===id)?.campaignName||"", partner:"", platform:"", detail:"Metrics cleared from pacing tab"});
             }}/>
         ) : activeTab==="reports" ? (
-          <ReportsTabWrapper campaigns={campaigns} archive={archive} reminders={reminders} onMergeStations={handleMergeStations}/>
+          <ReportsTabWrapper campaigns={campaigns} archive={archive} reminders={reminders}/>
         ) : activeTab==="vault" ? (
           <ReportVault onAnalyzeWithZeus={(report, compare)=>{
             // Switch to Zeus tab with a pre-filled analysis prompt
